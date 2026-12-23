@@ -27,44 +27,33 @@ jobs:
       run: |
         echo "BUILD_KERNEL_VERSION=${{ github.event.inputs.tag }}" >> $GITHUB_ENV
 
-    - name: Patch defconfig
+    - name: Force SELinux permissive
       run: |
-        cat build.sh
-        names=$(grep -ohE '[A-Za-z0-9_.-]+_defconfig' build.sh | sort -u)
-        found=0
-        for n in $names; do
-          f="arch/arm64/configs/$n"
-          [ -f "$f" ] || continue
-          found=1
-          echo "Patching $f"
-          cat >> "$f" <<'CFG'
+        f=security/selinux/include/security.h
+        sed -i '/bool enforcing_enabled(/,/^}/ s/return .*;/return false;/' "$f"
+        grep -A4 'bool enforcing_enabled(' "$f"
+        grep -A4 'bool enforcing_enabled(' "$f" | grep -q 'return false;'
 
-        CONFIG_SECURITY_SELINUX_DEVELOP=y
-        CONFIG_CMDLINE="androidboot.selinux=permissive"
-        CONFIG_CMDLINE_EXTEND=y
-        # CONFIG_SECURITY_DEFEX is not set
-        # CONFIG_PROCA is not set
-        # CONFIG_FIVE is not set
-        # CONFIG_ZRAM is not set
-        CFG
-        done
-        [ "$found" = 1 ] || { echo "No defconfig found in build.sh"; exit 1; }
+    - name: Patch build.sh
+      run: |
+        cat > fixconfig.sh <<'FIX'
+        set -e
+        ./scripts/config --file out/.config \
+          -e SECURITY_SELINUX_DEVELOP \
+          -d SECURITY_DEFEX -d PROCA -d FIVE -d ZRAM
+        make $ARGS olddefconfig
+        grep -E 'SELINUX_DEVELOP|SECURITY_DEFEX|CONFIG_PROCA|CONFIG_FIVE|CONFIG_ZRAM|CONFIG_KSU' out/.config || true
+        grep -q '^CONFIG_SECURITY_SELINUX_DEVELOP=y' out/.config
+        ! grep -qE '^CONFIG_(SECURITY_DEFEX|PROCA|FIVE|ZRAM)=y' out/.config
+        grep -q '^CONFIG_KSU=y' out/.config
+        FIX
+        sed -i '/make ${ARGS} menuconfig/a bash ./fixconfig.sh || exit 1' build.sh
+        grep -A2 'menuconfig' build.sh
+        grep -q 'fixconfig.sh' build.sh
 
     - name: Compile Kernel
       run: |
         bash build.sh
-
-    - name: Verify config
-      run: |
-        mkdir check
-        tar -xf build/*.tar -C check
-        ls -l check
-        [ -f check/boot.img ] || lz4 -d check/boot.img.lz4 check/boot.img
-        ./scripts/extract-ikconfig check/boot.img > final.config
-        grep -E 'KSU|SELINUX_DEVELOP|CMDLINE|DEFEX|PROCA|ZRAM' final.config || true
-        grep -q '^CONFIG_SECURITY_SELINUX_DEVELOP=y' final.config
-        grep -q 'androidboot.selinux=permissive' final.config
-        ! grep -q '^CONFIG_SECURITY_DEFEX=y' final.config
 
     - name: Upload Artifacts
       uses: actions/upload-artifact@v4
