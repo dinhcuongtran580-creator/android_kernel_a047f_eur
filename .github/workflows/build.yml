@@ -26,22 +26,34 @@ jobs:
       run: |
         echo "BUILD_KERNEL_VERSION=${{ github.event.inputs.tag }}" >> $GITHUB_ENV
 
-    - name: Update KernelSU Next to latest development commit
+    - name: Update KernelSU Next to latest release tag
       run: |
         set -e
         git submodule update --init KernelSU-Next
         cd KernelSU-Next
-        git remote set-head origin -a
-        default_branch="$(git symbolic-ref refs/remotes/origin/HEAD | sed 's@^refs/remotes/origin/@@')"
-        echo "Default branch: $default_branch"
-        git fetch --unshallow origin "$default_branch" || git fetch origin "$default_branch"
-        git checkout --force "origin/$default_branch"
+        git remote set-branches origin '*'
+        git fetch --unshallow --tags origin || git fetch --tags origin
+        latest="$(git tag -l 'v*' | sort -V | tail -1)"
+        echo "Latest tag: $latest"
+        git log -1 --oneline HEAD
+        git checkout --force "$latest"
         cd ..
         count=$(git -C KernelSU-Next rev-list --count HEAD)
         sha=$(git -C KernelSU-Next rev-parse --short HEAD)
+        echo "KernelSU Next tag: $latest"
+        echo "KernelSU Next commit: $sha"
         echo "KernelSU Next commit count: $count"
-        echo "KernelSU Next commit: $sha (this is unreleased dev code, not a tagged release)"
         [ "$count" -gt 900 ]
+
+    - name: Check SuSFS patch
+      run: |
+        echo "Checking for SuSFS traces in KernelSU-Next..."
+        grep -rniE 'susfs' KernelSU-Next/kernel/*.c KernelSU-Next/kernel/*.h 2>/dev/null | head -n 10 || true
+        n=$(grep -rliE 'susfs' KernelSU-Next/kernel 2>/dev/null | wc -l)
+        echo "Files mentioning susfs: $n"
+        if [ "$n" -eq 0 ]; then
+          echo "::warning::No SuSFS references found after updating to latest tag."
+        fi
 
     - name: Force SELinux permissive
       run: |
