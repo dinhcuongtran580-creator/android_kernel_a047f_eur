@@ -26,15 +26,20 @@ jobs:
       run: |
         echo "BUILD_KERNEL_VERSION=${{ github.event.inputs.tag }}" >> $GITHUB_ENV
 
-    - name: Fetch KernelSU Next with full history
+    - name: Update KernelSU Next to latest
       run: |
+        set -e
         git submodule update --init KernelSU-Next
-        if [ "$(git -C KernelSU-Next rev-parse --is-shallow-repository)" = true ]; then
-          git -C KernelSU-Next fetch --unshallow --tags
-        fi
-        git -C KernelSU-Next log -1 --oneline
+        cd KernelSU-Next
+        git remote set-branches origin '*'
+        git fetch --unshallow --tags origin || git fetch --tags origin
+        latest="$(git tag -l 'v*' | sort -V | tail -1)"
+        echo "Latest tag: $latest"
+        git checkout --force "$latest"
+        cd ..
         count=$(git -C KernelSU-Next rev-list --count HEAD)
         echo "KernelSU Next commit count: $count"
+        echo "KernelSU Next tag: $latest"
         [ "$count" -gt 900 ]
 
     - name: Force SELinux permissive
