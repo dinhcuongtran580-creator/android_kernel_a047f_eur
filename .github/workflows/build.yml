@@ -26,20 +26,21 @@ jobs:
       run: |
         echo "BUILD_KERNEL_VERSION=${{ github.event.inputs.tag }}" >> $GITHUB_ENV
 
-    - name: Update KernelSU Next to latest
+    - name: Update KernelSU Next to latest development commit
       run: |
         set -e
         git submodule update --init KernelSU-Next
         cd KernelSU-Next
-        git remote set-branches origin '*'
-        git fetch --unshallow --tags origin || git fetch --tags origin
-        latest="$(git tag -l 'v*' | sort -V | tail -1)"
-        echo "Latest tag: $latest"
-        git checkout --force "$latest"
+        git remote set-head origin -a
+        default_branch="$(git symbolic-ref refs/remotes/origin/HEAD | sed 's@^refs/remotes/origin/@@')"
+        echo "Default branch: $default_branch"
+        git fetch --unshallow origin "$default_branch" || git fetch origin "$default_branch"
+        git checkout --force "origin/$default_branch"
         cd ..
         count=$(git -C KernelSU-Next rev-list --count HEAD)
+        sha=$(git -C KernelSU-Next rev-parse --short HEAD)
         echo "KernelSU Next commit count: $count"
-        echo "KernelSU Next tag: $latest"
+        echo "KernelSU Next commit: $sha (this is unreleased dev code, not a tagged release)"
         [ "$count" -gt 900 ]
 
     - name: Force SELinux permissive
