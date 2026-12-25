@@ -50,7 +50,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ccache cpio curl flex git kmod \
-            libelf-dev libssl-dev lz4 openssl python3 zip clang lld llvm
+            libelf-dev libssl-dev lz4 openssl python3 zip clang lld llvm \
+            binutils-aarch64-linux-gnu
 
       - name: Restore ccache
         uses: actions/cache@v4
@@ -137,7 +138,8 @@ jobs:
           cd kernel_src
 
           export ARCH=arm64 SUBARCH=arm64
-          export LLVM=1 LLVM_IAS=1
+          export LLVM=1 LLVM_IAS=0
+          export CROSS_COMPILE=aarch64-linux-gnu-
           export CC="ccache clang"
           export LD=ld.lld
           export PLATFORM_VERSION=13
@@ -170,7 +172,8 @@ jobs:
           set -euo pipefail
           cd kernel_src
           export ARCH=arm64 SUBARCH=arm64
-          export LLVM=1 LLVM_IAS=1
+          export LLVM=1 LLVM_IAS=0
+          export CROSS_COMPILE=aarch64-linux-gnu-
           export CC="ccache clang"
           export LD=ld.lld
           export KBUILD_BUILD_USER="${{ inputs.kbuild_user }}"
