@@ -12,11 +12,11 @@ on:
         required: true
         default: "sus"
       defconfig:
-        description: "Target defconfig"
+        description: "Target defconfig (relative to arch/arm64/configs or auto-detected)"
         required: true
         default: "a04s_defconfig"
       ksu_ref:
-        description: "Pinned KernelSU-Next ref (empty to default to v1.0.5)"
+        description: "KernelSU-Next tag/branch/commit (default: v1.0.5)"
         required: false
         default: "v1.0.5"
       susfs_patch_path:
@@ -78,10 +78,16 @@ jobs:
           rm -rf KernelSU-Next
           git clone --filter=blob:none --no-checkout "https://github.com/KernelSU-Next/KernelSU-Next.git" KernelSU-Next
 
-          git -C KernelSU-Next fetch --depth=1 origin "refs/tags/${TARGET_REF}:refs/tags/${TARGET_REF}" 2>/dev/null \
-            || git -C KernelSU-Next fetch --depth=1 origin "${TARGET_REF}"
+          if git -C KernelSU-Next fetch --depth=1 origin "refs/tags/${TARGET_REF}:refs/tags/${TARGET_REF}"; then
+            git -C KernelSU-Next checkout "refs/tags/${TARGET_REF}"
+          elif git -C KernelSU-Next fetch --depth=1 origin "${TARGET_REF}"; then
+            git -C KernelSU-Next checkout FETCH_HEAD
+          else
+            echo "Không tìm thấy ref '${TARGET_REF}' trên KernelSU-Next. Danh sách tags gần nhất:"
+            git -C KernelSU-Next ls-remote --tags origin | tail -n 30 || true
+            exit 1
+          fi
 
-          git -C KernelSU-Next checkout FETCH_HEAD
           git -C KernelSU-Next rev-parse --short HEAD
 
       - name: Dry-run and apply SuSFS patch
@@ -96,12 +102,39 @@ jobs:
             echo "Giữ nguyên hook SuSFS có sẵn trong nhánh."
           fi
 
-      - name: Hygiene check & defconfig baseline
+      - name: Normalize Kconfig & patch GPU Kconfig
         run: |
           set -euo pipefail
           cd kernel_src
 
           find . -name 'Kconfig*' -type f -exec sed -i 's/\r$//' {} +
+
+          cat <<'PY' > /tmp/patch_gpu_kconfig.py
+          import pathlib, re
+
+          p = pathlib.Path("drivers/gpu/arm/Kconfig")
+          if p.is_file():
+              src = p.read_text(encoding="utf-8", errors="replace")
+              src = re.sub(
+                  r"^\s*default MALI_BIFROST_R32P1 if \$\(PLATFORM_VERSION\) <= 12\s*$",
+                  "",
+                  src,
+                  flags=re.M,
+              )
+              src = re.sub(
+                  r"^\s*default MALI_BIFROST_R38P1 if \$\(PLATFORM_VERSION\) >= 13\s*$",
+                  "\tdefault MALI_BIFROST_R38P1",
+                  src,
+                  flags=re.M,
+              )
+              p.write_text(src, encoding="utf-8")
+          PY
+          python3 /tmp/patch_gpu_kconfig.py
+
+      - name: Hygiene check & defconfig baseline
+        run: |
+          set -euo pipefail
+          cd kernel_src
 
           export ARCH=arm64 SUBARCH=arm64
           export LLVM=1 LLVM_IAS=1
@@ -109,26 +142,26 @@ jobs:
           export LD=ld.lld
           export PLATFORM_VERSION=13
 
-          if ! make O=out "${{ inputs.defconfig }}"; then
-            cat <<'PY' > /tmp/fix_mali_kconfig.py
-          import pathlib, re
-          p = pathlib.Path("drivers/gpu/arm/Kconfig")
-          s = p.read_text(encoding="utf-8", errors="replace")
-          s = re.sub(r"^\s*default MALI_BIFROST_R32P1 if \$\(PLATFORM_VERSION\) <= 12\s*$", "", s, flags=re.M)
-          s = re.sub(r"^\s*default MALI_BIFROST_R38P1 if \$\(PLATFORM_VERSION\) >= 13\s*$", "\tdefault MALI_BIFROST_R38P1", s, flags=re.M)
-          p.write_text(s, encoding="utf-8")
-          PY
-            python3 /tmp/fix_mali_kconfig.py
-            rm -rf out
-            make O=out "${{ inputs.defconfig }}"
+          DEFCONFIG_IN="${{ inputs.defconfig }}"
+          if [ ! -f "arch/arm64/configs/${DEFCONFIG_IN}" ]; then
+            echo "Không thấy arch/arm64/configs/${DEFCONFIG_IN}, đang dò defconfig..."
+            find arch/arm64/configs -maxdepth 3 -type f | sort
+            FOUND_DEF="$(find arch/arm64/configs -maxdepth 3 -type f \( -name '*a04s*defconfig' -o -name '*a047*defconfig' -o -name '*04s*defconfig' -o -name '*exynos*defconfig' \) | head -n 1 || true)"
+            test -n "$FOUND_DEF" || { echo "Không tìm thấy defconfig phù hợp"; exit 1; }
+            DEFCONFIG_IN="${FOUND_DEF#arch/arm64/configs/}"
+            echo "Dùng defconfig: $DEFCONFIG_IN"
           fi
 
-          ./scripts/config --file out/.config \
-            --enable SECURITY_SELINUX \
-            --disable SECURITY_SELINUX_DEVELOP \
-            --enable KALLSYMS \
-            --enable KSU \
-            --enable KSU_SUSFS
+          make O=out "$DEFCONFIG_IN"
+
+          if [ -x ./scripts/config ]; then
+            ./scripts/config --file out/.config \
+              --enable SECURITY_SELINUX \
+              --disable SECURITY_SELINUX_DEVELOP \
+              --enable KALLSYMS || true
+            ./scripts/config --file out/.config --enable KSU || true
+            ./scripts/config --file out/.config --enable KSU_SUSFS || true
+          fi
 
           grep -E "CONFIG_KSU|CONFIG_SECURITY_SELINUX|CONFIG_LOCALVERSION" out/.config || true
 
@@ -136,7 +169,10 @@ jobs:
         run: |
           set -euo pipefail
           cd kernel_src
-          export ARCH=arm64 SUBARCH=arm64 LLVM=1 LLVM_IAS=1 CC="ccache clang" LD=ld.lld
+          export ARCH=arm64 SUBARCH=arm64
+          export LLVM=1 LLVM_IAS=1
+          export CC="ccache clang"
+          export LD=ld.lld
           export KBUILD_BUILD_USER="${{ inputs.kbuild_user }}"
           export KBUILD_BUILD_HOST="${{ inputs.kbuild_host }}"
           export LOCALVERSION=""
@@ -169,14 +205,14 @@ jobs:
           set -euo pipefail
           rm -rf apk_out && mkdir -p apk_out
 
-          curl -fsSL \
+          curl -fsSL --retry 3 --retry-delay 2 \
             -H "Accept: application/vnd.github+json" \
             -H "User-Agent: sm-a047f-ci" \
             ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
             "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/latest" \
             -o /tmp/ksu_release.json
 
-          python3 - <<'PY'
+          cat <<'PY' > /tmp/download_apk.py
           import json, sys, urllib.request
 
           with open("/tmp/ksu_release.json", "r", encoding="utf-8") as f:
@@ -187,16 +223,17 @@ jobs:
               print("No APK asset found in latest release", file=sys.stderr)
               sys.exit(1)
 
-          a = assets[0]
-          name = a["name"]
+          asset = assets[0]
+          name = asset["name"]
           req = urllib.request.Request(
-              a["browser_download_url"],
+              asset["browser_download_url"],
               headers={"User-Agent": "sm-a047f-ci"},
           )
           with urllib.request.urlopen(req, timeout=60) as resp, open(f"apk_out/{name}", "wb") as out:
               out.write(resp.read())
           print("Downloaded:", name)
           PY
+          python3 /tmp/download_apk.py
 
           (cd apk_out && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
