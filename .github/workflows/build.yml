@@ -100,7 +100,30 @@ jobs:
         run: |
           set -euo pipefail
           cd kernel_src
-          export ARCH=arm64 SUBARCH=arm64 LLVM=1 LLVM_IAS=1 CC="ccache clang" LD=ld.lld
+
+          echo "--- Inspect drivers/gpu/arm/Kconfig (lines 1-45) ---"
+          nl -ba drivers/gpu/arm/Kconfig | sed -n '1,45p'
+
+          echo "--- Strip CRLF from Kconfig files ---"
+          python3 - <<'PY'
+          import pathlib
+          root = pathlib.Path(".")
+          fixed = 0
+          for p in root.rglob("Kconfig*"):
+              if not p.is_file():
+                  continue
+              data = p.read_bytes()
+              if b"\r\n" in data:
+                  p.write_bytes(data.replace(b"\r\n", b"\n"))
+                  fixed += 1
+          print(f"Normalized CRLF in {fixed} Kconfig files")
+          PY
+
+          export ARCH=arm64 SUBARCH=arm64
+          export LLVM=1 LLVM_IAS=1
+          export CC="ccache clang"
+          export LD=ld.lld
+
           make O=out "${{ inputs.defconfig }}"
 
           ./scripts/config --file out/.config \
@@ -109,6 +132,8 @@ jobs:
             --enable KALLSYMS \
             --enable KSU \
             --enable KSU_SUSFS
+
+          grep -E "CONFIG_KSU|CONFIG_SECURITY_SELINUX|CONFIG_LOCALVERSION" out/.config || true
 
           grep -E "CONFIG_KSU|CONFIG_SECURITY_SELINUX|CONFIG_LOCALVERSION" out/.config || true
 
