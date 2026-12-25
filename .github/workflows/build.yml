@@ -6,19 +6,19 @@ on:
       kernel_repo:
         description: "Source kernel git URL (4.19.198 a04s)"
         required: true
-        default: "https://github.com/OWNER/android_kernel_samsung_a04s.git"
+        default: "https://github.com/dinhcuongtran580-creator/android_kernel_a047f_eur.git"
       kernel_ref:
         description: "Branch, tag, or commit"
         required: true
-        default: "main"
+        default: "sus"
       defconfig:
         description: "Target defconfig"
         required: true
         default: "a04s_defconfig"
       ksu_ref:
-        description: "Pinned KernelSU-Next ref compatible with SuSFS (e.g. v1.0.5 or commit)"
-        required: true
-        default: "v1.0.5"
+        description: "Pinned KernelSU-Next ref (empty to keep repo gitlink ce0ff73)"
+        required: false
+        default: "ce0ff73"
       susfs_patch_path:
         description: "Relative path to SuSFS patch inside workspace (optional)"
         required: false
@@ -41,9 +41,12 @@ jobs:
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: false
 
       - name: Install build dependencies
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ccache cpio curl flex git kmod \
@@ -60,42 +63,53 @@ jobs:
 
       - name: Clone clean kernel source
         run: |
+          set -euo pipefail
+          rm -rf kernel_src
           git clone --depth=1 --branch "${{ inputs.kernel_ref }}" "${{ inputs.kernel_repo }}" kernel_src
-          cd kernel_src
-          git status --porcelain
+          git -C kernel_src status --porcelain
 
       - name: Pin KernelSU-Next & verify SuSFS compatibility
         run: |
+          set -euo pipefail
           cd kernel_src
-          if [ -d KernelSU-Next ]; then
-            git -C KernelSU-Next fetch --all --tags
-            git -C KernelSU-Next checkout "${{ inputs.ksu_ref }}"
+          TARGET_REF="${{ inputs.ksu_ref }}"
+          if [ -z "$TARGET_REF" ]; then
+            TARGET_REF="ce0ff73"
+          fi
+
+          if [ -d KernelSU-Next/.git ]; then
+            git -C KernelSU-Next fetch --tags --depth=1 origin || true
+            git -C KernelSU-Next checkout --detach "$TARGET_REF"
           else
-            curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/main/kernel/setup.sh" -o /tmp/ksu_setup.sh
-            bash /tmp/ksu_setup.sh "${{ inputs.ksu_ref }}" || {
-              echo "Ref ${{ inputs.ksu_ref }} không khớp hoặc bị gỡ; dùng commit/tag khớp SuSFS 4.19."
-              exit 1
+            # Submodule chưa init hoặc chỉ là gitlink rỗng: clone trực tiếp vào KernelSU-Next
+            rm -rf KernelSU-Next
+            git clone --filter=blob:none "https://github.com/KernelSU-Next/KernelSU-Next.git" KernelSU-Next
+            git -C KernelSU-Next checkout --detach "$TARGET_REF" || {
+              echo "Ref '$TARGET_REF' không tồn tại trên KernelSU-Next; thử fallback ce0ff73"
+              git -C KernelSU-Next checkout --detach ce0ff73
             }
           fi
+          git -C KernelSU-Next rev-parse --short HEAD
 
       - name: Dry-run and apply SuSFS patch
         run: |
+          set -euo pipefail
           cd kernel_src
           if [ -n "${{ inputs.susfs_patch_path }}" ]; then
             test -f "../${{ inputs.susfs_patch_path }}" || { echo "Không tìm thấy patch SuSFS"; exit 1; }
             git apply --check "../${{ inputs.susfs_patch_path }}"
             git apply "../${{ inputs.susfs_patch_path }}"
           else
-            echo "Không áp patch ngoài; giữ nguyên hook SuSFS có sẵn trong nhánh."
+            echo "Giữ nguyên hook SuSFS có sẵn trong nhánh."
           fi
 
       - name: Hygiene check & defconfig baseline
         run: |
+          set -euo pipefail
           cd kernel_src
           export ARCH=arm64 SUBARCH=arm64 LLVM=1 LLVM_IAS=1 CC="ccache clang" LD=ld.lld
           make O=out "${{ inputs.defconfig }}"
 
-          # Giữ SELinux enforcing, bảo vệ con trỏ nhân và hạn chế rò rỉ thông tin cơ bản
           ./scripts/config --file out/.config \
             --enable SECURITY_SELINUX \
             --disable SECURITY_SELINUX_DEVELOP \
@@ -103,11 +117,11 @@ jobs:
             --enable KSU \
             --enable KSU_SUSFS
 
-          # Cảnh báo nếu có cờ debug/ftrace bất thường bật sẵn trong .config
           grep -E "CONFIG_KSU|CONFIG_SECURITY_SELINUX|CONFIG_LOCALVERSION" out/.config || true
 
       - name: Build clean kernel Image
         run: |
+          set -euo pipefail
           cd kernel_src
           export ARCH=arm64 SUBARCH=arm64 LLVM=1 LLVM_IAS=1 CC="ccache clang" LD=ld.lld
           export KBUILD_BUILD_USER="${{ inputs.kbuild_user }}"
@@ -117,13 +131,13 @@ jobs:
 
       - name: Package artifacts & checksums
         run: |
-          mkdir -p dist
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist
           cp kernel_src/out/arch/arm64/boot/Image dist/Image
           if [ -f kernel_src/out/arch/arm64/boot/dts/exynos/dtb.img ]; then
             cp kernel_src/out/arch/arm64/boot/dts/exynos/dtb.img dist/dtb.img
           fi
-          cd dist && sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          (cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Upload kernel artifacts
         uses: actions/upload-artifact@v4
@@ -136,24 +150,42 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Fetch latest KernelSU-Next Manager APK
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p apk_out
-          curl -fsSL "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/latest" \
-            | python3 - <<'PY'
+          set -euo pipefail
+          rm -rf apk_out && mkdir -p apk_out
+
+          curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "User-Agent: sm-a047f-ci" \
+            ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+            "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/latest" \
+            -o /tmp/ksu_release.json
+
+          python3 - <<'PY'
           import json, sys, urllib.request
 
-          data = json.load(sys.stdin)
+          with open("/tmp/ksu_release.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+
           assets = [a for a in data.get("assets", []) if a.get("name", "").endswith(".apk")]
           if not assets:
+              print("No APK asset found in latest release", file=sys.stderr)
               sys.exit(1)
 
           a = assets[0]
           name = a["name"]
-          urllib.request.urlretrieve(a["browser_download_url"], f"apk_out/{name}")
+          req = urllib.request.Request(
+              a["browser_download_url"],
+              headers={"User-Agent": "sm-a047f-ci"},
+          )
+          with urllib.request.urlopen(req, timeout=60) as resp, open(f"apk_out/{name}", "wb") as out:
+              out.write(resp.read())
           print("Downloaded:", name)
           PY
-          cd apk_out && sha256sum *.apk > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+
+          (cd apk_out && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Upload latest Manager APK
         uses: actions/upload-artifact@v4
