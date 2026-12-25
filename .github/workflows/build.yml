@@ -73,24 +73,20 @@ jobs:
           set -euo pipefail
           cd kernel_src
           TARGET_REF="${{ inputs.ksu_ref }}"
-          if [ -z "$TARGET_REF" ]; then
-            TARGET_REF="ce0ff73"
+
+          rm -rf KernelSU-Next
+          git clone "https://github.com/KernelSU-Next/KernelSU-Next.git" KernelSU-Next
+
+          if [ -n "$TARGET_REF" ]; then
+            if git -C KernelSU-Next rev-parse --verify "${TARGET_REF}^{commit}" >/dev/null 2>&1; then
+              git -C KernelSU-Next checkout "$TARGET_REF"
+            else
+              git -C KernelSU-Next fetch --tags origin
+              git -C KernelSU-Next checkout "$TARGET_REF"
+            fi
           fi
 
-          if [ -d KernelSU-Next/.git ]; then
-            git -C KernelSU-Next fetch --tags --depth=1 origin || true
-            git -C KernelSU-Next checkout --detach "$TARGET_REF"
-          else
-            # Submodule chưa init hoặc chỉ là gitlink rỗng: clone trực tiếp vào KernelSU-Next
-            rm -rf KernelSU-Next
-            git clone --filter=blob:none "https://github.com/KernelSU-Next/KernelSU-Next.git" KernelSU-Next
-            git -C KernelSU-Next checkout --detach "$TARGET_REF" || {
-              echo "Ref '$TARGET_REF' không tồn tại trên KernelSU-Next; thử fallback ce0ff73"
-              git -C KernelSU-Next checkout --detach ce0ff73
-            }
-          fi
           git -C KernelSU-Next rev-parse --short HEAD
-
       - name: Dry-run and apply SuSFS patch
         run: |
           set -euo pipefail
