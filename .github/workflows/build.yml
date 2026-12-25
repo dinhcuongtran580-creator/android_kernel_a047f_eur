@@ -101,30 +101,43 @@ jobs:
           set -euo pipefail
           cd kernel_src
 
-          echo "--- Inspect drivers/gpu/arm/Kconfig (lines 1-45) ---"
-          nl -ba drivers/gpu/arm/Kconfig | sed -n '1,45p'
-
-          echo "--- Strip CRLF from Kconfig files ---"
           python3 - <<'PY'
           import pathlib
-          root = pathlib.Path(".")
-          fixed = 0
-          for p in root.rglob("Kconfig*"):
-              if not p.is_file():
-                  continue
-              data = p.read_bytes()
-              if b"\r\n" in data:
-                  p.write_bytes(data.replace(b"\r\n", b"\n"))
-                  fixed += 1
-          print(f"Normalized CRLF in {fixed} Kconfig files")
+          for p in pathlib.Path(".").rglob("Kconfig*"):
+              if p.is_file():
+                  data = p.read_bytes()
+                  if b"\r\n" in data:
+                      p.write_bytes(data.replace(b"\r\n", b"\n"))
           PY
 
           export ARCH=arm64 SUBARCH=arm64
           export LLVM=1 LLVM_IAS=1
           export CC="ccache clang"
           export LD=ld.lld
+          export PLATFORM_VERSION=13
 
-          make O=out "${{ inputs.defconfig }}"
+          if ! make O=out "${{ inputs.defconfig }}"; then
+            python3 - <<'PY'
+            import pathlib, re
+            p = pathlib.Path("drivers/gpu/arm/Kconfig")
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            txt = re.sub(
+                r'^\s*default MALI_BIFROST_R32P1 if \$\(PLATFORM_VERSION\) <= 12\s*$',
+                '',
+                txt,
+                flags=re.M,
+            )
+            txt = re.sub(
+                r'^\s*default MALI_BIFROST_R38P1 if \$\(PLATFORM_VERSION\) >= 13\s*$',
+                '\tdefault MALI_BIFROST_R38P1',
+                txt,
+                flags=re.M,
+            )
+            p.write_text(txt, encoding="utf-8")
+            PY
+            rm -rf out
+            make O=out "${{ inputs.defconfig }}"
+          fi
 
           ./scripts/config --file out/.config \
             --enable SECURITY_SELINUX \
@@ -132,8 +145,6 @@ jobs:
             --enable KALLSYMS \
             --enable KSU \
             --enable KSU_SUSFS
-
-          grep -E "CONFIG_KSU|CONFIG_SECURITY_SELINUX|CONFIG_LOCALVERSION" out/.config || true
 
           grep -E "CONFIG_KSU|CONFIG_SECURITY_SELINUX|CONFIG_LOCALVERSION" out/.config || true
 
