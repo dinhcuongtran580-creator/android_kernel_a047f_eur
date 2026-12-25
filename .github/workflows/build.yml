@@ -49,30 +49,23 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ca-certificates ccache cpio curl flex \
+            bc bison build-essential ca-certificates cpio curl flex \
             git kmod libelf-dev libssl-dev lz4 openssl python3 tar xz-utils zip
 
-      - name: Setup prebuilt Clang toolchain
+      - name: Setup Android 4.19-compatible toolchain
         run: |
           set -euo pipefail
-          mkdir -p /opt/clang
-          TOOLCHAIN_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r450784d.tar.gz"
-          if curl -fsSL --retry 3 --retry-delay 2 "$TOOLCHAIN_URL" -o /tmp/clang.tar.gz; then
-            tar -xf /tmp/clang.tar.gz -C /opt/clang
-            rm -f /tmp/clang.tar.gz
+          mkdir -p /opt/toolchain
+          # Dùng prebuilt clang-r383902b (Android R - rất hợp kernel 4.19 Samsung)
+          if git clone --depth=1 https://gitlab.com/LeddaZ/clang-r383902b.git /opt/toolchain/clang 2>/dev/null \
+             || git clone --depth=1 https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 -b android-11.0.0_r1 /opt/toolchain/clang_full 2>/dev/null; then
+            echo "Toolchain cloned"
           else
-            echo "Không tải được prebuilt Clang từ AOSP, fallback sang apt clang + binutils"
-            sudo apt-get install -y --no-install-recommends clang lld llvm binutils-aarch64-linux-gnu
+            echo "Fallback: cài gcc-aarch64-linux-gnu + binutils-aarch64-linux-gnu"
+            sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
           fi
-
-      - name: Restore ccache
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ccache
-          key: ccache-a047f-419-${{ inputs.defconfig }}-${{ inputs.ksu_ref }}-${{ github.run_id }}
-          restore-keys: |
-            ccache-a047f-419-${{ inputs.defconfig }}-${{ inputs.ksu_ref }}-
-            ccache-a047f-419-${{ inputs.defconfig }}-
+          git clone --depth=1 https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9 /opt/toolchain/gcc64 2>/dev/null || true
+          git clone --depth=1 https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/arm/arm-linux-androideabi-4.9 /opt/toolchain/gcc32 2>/dev/null || true
 
       - name: Clone clean kernel source
         run: |
@@ -149,22 +142,26 @@ jobs:
           set -euo pipefail
           cd kernel_src
 
-          if [ -x /opt/clang/bin/clang ]; then
-            export PATH="/opt/clang/bin:$PATH"
-            export LLVM=1 LLVM_IAS=1
-            export CC="ccache clang"
-            export LD=ld.lld
-            export KCFLAGS=""
-          else
-            export LLVM=1 LLVM_IAS=0
-            export CROSS_COMPILE=aarch64-linux-gnu-
-            export CC="ccache clang"
-            export LD=ld.lld
-            export KCFLAGS="-gdwarf-4"
-          fi
-
           export ARCH=arm64 SUBARCH=arm64
           export PLATFORM_VERSION=13
+          export KBUILD_BUILD_USER="${{ inputs.kbuild_user }}"
+          export KBUILD_BUILD_HOST="${{ inputs.kbuild_host }}"
+
+          CLANG_BIN=""
+          if [ -x /opt/toolchain/clang/bin/clang ]; then
+            CLANG_BIN="/opt/toolchain/clang/bin"
+          elif [ -x /opt/toolchain/clang_full/clang-r383902b/bin/clang ]; then
+            CLANG_BIN="/opt/toolchain/clang_full/clang-r383902b/bin"
+          fi
+
+          if [ -n "$CLANG_BIN" ]; then
+            export PATH="$CLANG_BIN:$PATH"
+            MAKE_ARGS=(O=out CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf)
+            [ -d /opt/toolchain/gcc64/bin ] && MAKE_ARGS+=(CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=/opt/toolchain/gcc64/bin/aarch64-linux-android-)
+            [ -d /opt/toolchain/gcc32/bin ] && MAKE_ARGS+=(CROSS_COMPILE_ARM32=/opt/toolchain/gcc32/bin/arm-linux-androideabi-)
+          else
+            MAKE_ARGS=(O=out CROSS_COMPILE=aarch64-linux-gnu-)
+          fi
 
           DEFCONFIG_IN="${{ inputs.defconfig }}"
           if [ ! -f "arch/arm64/configs/${DEFCONFIG_IN}" ]; then
@@ -177,7 +174,7 @@ jobs:
           fi
 
           rm -rf out
-          make O=out "$DEFCONFIG_IN"
+          make "${MAKE_ARGS[@]}" "$DEFCONFIG_IN"
 
           if [ -x ./scripts/config ]; then
             ./scripts/config --file out/.config \
@@ -195,25 +192,34 @@ jobs:
           set -euo pipefail
           cd kernel_src
 
-          if [ -x /opt/clang/bin/clang ]; then
-            export PATH="/opt/clang/bin:$PATH"
-            export LLVM=1 LLVM_IAS=1
-            export CC="ccache clang"
-            export LD=ld.lld
-            export KCFLAGS=""
-          else
-            export LLVM=1 LLVM_IAS=0
-            export CROSS_COMPILE=aarch64-linux-gnu-
-            export CC="ccache clang"
-            export LD=ld.lld
-            export KCFLAGS="-gdwarf-4"
-          fi
-
           export ARCH=arm64 SUBARCH=arm64
           export KBUILD_BUILD_USER="${{ inputs.kbuild_user }}"
           export KBUILD_BUILD_HOST="${{ inputs.kbuild_host }}"
           export LOCALVERSION=""
-          make -j"$(nproc)" O=out Image
+
+          CLANG_BIN=""
+          if [ -x /opt/toolchain/clang/bin/clang ]; then
+            CLANG_BIN="/opt/toolchain/clang/bin"
+          elif [ -x /opt/toolchain/clang_full/clang-r383902b/bin/clang ]; then
+            CLANG_BIN="/opt/toolchain/clang_full/clang-r383902b/bin"
+          fi
+
+          if [ -n "$CLANG_BIN" ]; then
+            export PATH="$CLANG_BIN:$PATH"
+            MAKE_ARGS=(O=out CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf)
+            [ -d /opt/toolchain/gcc64/bin ] && MAKE_ARGS+=(CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=/opt/toolchain/gcc64/bin/aarch64-linux-android-)
+            [ -d /opt/toolchain/gcc32/bin ] && MAKE_ARGS+=(CROSS_COMPILE_ARM32=/opt/toolchain/gcc32/bin/arm-linux-androideabi-)
+          else
+            MAKE_ARGS=(O=out CROSS_COMPILE=aarch64-linux-gnu-)
+          fi
+
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" Image 2>&1 | tee /tmp/build.log || {
+            echo "=== FIRST REAL ERRORS ==="
+            grep -nE "(^|: )error:|Error [0-9]|undefined reference|multiple definition|ld\.lld:|FAILED" /tmp/build.log | head -n 40 || true
+            echo "=== LAST 60 LINES ==="
+            tail -n 60 /tmp/build.log || true
+            exit 1
+          }
 
       - name: Package artifacts & checksums
         run: |
