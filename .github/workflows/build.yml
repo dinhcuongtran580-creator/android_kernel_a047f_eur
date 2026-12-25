@@ -49,9 +49,21 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache cpio curl flex git kmod \
-            libelf-dev libssl-dev lz4 openssl python3 zip clang lld llvm \
-            binutils-aarch64-linux-gnu
+            bc bison build-essential ca-certificates ccache cpio curl flex \
+            git kmod libelf-dev libssl-dev lz4 openssl python3 tar xz-utils zip
+
+      - name: Setup prebuilt Clang toolchain
+        run: |
+          set -euo pipefail
+          mkdir -p /opt/clang
+          TOOLCHAIN_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r450784d.tar.gz"
+          if curl -fsSL --retry 3 --retry-delay 2 "$TOOLCHAIN_URL" -o /tmp/clang.tar.gz; then
+            tar -xf /tmp/clang.tar.gz -C /opt/clang
+            rm -f /tmp/clang.tar.gz
+          else
+            echo "Không tải được prebuilt Clang từ AOSP, fallback sang apt clang + binutils"
+            sudo apt-get install -y --no-install-recommends clang lld llvm binutils-aarch64-linux-gnu
+          fi
 
       - name: Restore ccache
         uses: actions/cache@v4
@@ -137,11 +149,21 @@ jobs:
           set -euo pipefail
           cd kernel_src
 
+          if [ -x /opt/clang/bin/clang ]; then
+            export PATH="/opt/clang/bin:$PATH"
+            export LLVM=1 LLVM_IAS=1
+            export CC="ccache clang"
+            export LD=ld.lld
+            export KCFLAGS=""
+          else
+            export LLVM=1 LLVM_IAS=0
+            export CROSS_COMPILE=aarch64-linux-gnu-
+            export CC="ccache clang"
+            export LD=ld.lld
+            export KCFLAGS="-gdwarf-4"
+          fi
+
           export ARCH=arm64 SUBARCH=arm64
-          export LLVM=1 LLVM_IAS=0
-          export CROSS_COMPILE=aarch64-linux-gnu-
-          export CC="ccache clang"
-          export LD=ld.lld
           export PLATFORM_VERSION=13
 
           DEFCONFIG_IN="${{ inputs.defconfig }}"
@@ -154,6 +176,7 @@ jobs:
             echo "Dùng defconfig: $DEFCONFIG_IN"
           fi
 
+          rm -rf out
           make O=out "$DEFCONFIG_IN"
 
           if [ -x ./scripts/config ]; then
@@ -171,11 +194,22 @@ jobs:
         run: |
           set -euo pipefail
           cd kernel_src
+
+          if [ -x /opt/clang/bin/clang ]; then
+            export PATH="/opt/clang/bin:$PATH"
+            export LLVM=1 LLVM_IAS=1
+            export CC="ccache clang"
+            export LD=ld.lld
+            export KCFLAGS=""
+          else
+            export LLVM=1 LLVM_IAS=0
+            export CROSS_COMPILE=aarch64-linux-gnu-
+            export CC="ccache clang"
+            export LD=ld.lld
+            export KCFLAGS="-gdwarf-4"
+          fi
+
           export ARCH=arm64 SUBARCH=arm64
-          export LLVM=1 LLVM_IAS=0
-          export CROSS_COMPILE=aarch64-linux-gnu-
-          export CC="ccache clang"
-          export LD=ld.lld
           export KBUILD_BUILD_USER="${{ inputs.kbuild_user }}"
           export KBUILD_BUILD_HOST="${{ inputs.kbuild_host }}"
           export LOCALVERSION=""
