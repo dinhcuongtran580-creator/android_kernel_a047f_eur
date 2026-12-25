@@ -16,9 +16,9 @@ on:
         required: true
         default: "a04s_defconfig"
       ksu_ref:
-        description: "Pinned KernelSU-Next ref (empty to keep repo gitlink ce0ff73)"
+        description: "Pinned KernelSU-Next ref (empty to default to v1.0.5)"
         required: false
-        default: "ce0ff73"
+        default: "v1.0.5"
       susfs_patch_path:
         description: "Relative path to SuSFS patch inside workspace (optional)"
         required: false
@@ -83,7 +83,7 @@ jobs:
 
           git -C KernelSU-Next checkout FETCH_HEAD
           git -C KernelSU-Next rev-parse --short HEAD
-          
+
       - name: Dry-run and apply SuSFS patch
         run: |
           set -euo pipefail
@@ -101,14 +101,7 @@ jobs:
           set -euo pipefail
           cd kernel_src
 
-          python3 - <<'PY'
-          import pathlib
-          for p in pathlib.Path(".").rglob("Kconfig*"):
-              if p.is_file():
-                  data = p.read_bytes()
-                  if b"\r\n" in data:
-                      p.write_bytes(data.replace(b"\r\n", b"\n"))
-          PY
+          find . -name 'Kconfig*' -type f -exec sed -i 's/\r$//' {} +
 
           export ARCH=arm64 SUBARCH=arm64
           export LLVM=1 LLVM_IAS=1
@@ -117,24 +110,15 @@ jobs:
           export PLATFORM_VERSION=13
 
           if ! make O=out "${{ inputs.defconfig }}"; then
-            python3 - <<'PY'
-            import pathlib, re
-            p = pathlib.Path("drivers/gpu/arm/Kconfig")
-            txt = p.read_text(encoding="utf-8", errors="replace")
-            txt = re.sub(
-                r'^\s*default MALI_BIFROST_R32P1 if \$\(PLATFORM_VERSION\) <= 12\s*$',
-                '',
-                txt,
-                flags=re.M,
-            )
-            txt = re.sub(
-                r'^\s*default MALI_BIFROST_R38P1 if \$\(PLATFORM_VERSION\) >= 13\s*$',
-                '\tdefault MALI_BIFROST_R38P1',
-                txt,
-                flags=re.M,
-            )
-            p.write_text(txt, encoding="utf-8")
-            PY
+            cat <<'PY' > /tmp/fix_mali_kconfig.py
+          import pathlib, re
+          p = pathlib.Path("drivers/gpu/arm/Kconfig")
+          s = p.read_text(encoding="utf-8", errors="replace")
+          s = re.sub(r"^\s*default MALI_BIFROST_R32P1 if \$\(PLATFORM_VERSION\) <= 12\s*$", "", s, flags=re.M)
+          s = re.sub(r"^\s*default MALI_BIFROST_R38P1 if \$\(PLATFORM_VERSION\) >= 13\s*$", "\tdefault MALI_BIFROST_R38P1", s, flags=re.M)
+          p.write_text(s, encoding="utf-8")
+          PY
+            python3 /tmp/fix_mali_kconfig.py
             rm -rf out
             make O=out "${{ inputs.defconfig }}"
           fi
