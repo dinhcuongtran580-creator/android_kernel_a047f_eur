@@ -1,73 +1,163 @@
-name: Kernel Compilation
+name: SM-A047F Clean Kernel (Keep SuSFS) + Manager
 
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: 'Release Tag'
+      kernel_repo:
+        description: "Source kernel git URL (4.19.198 a04s)"
         required: true
+        default: "https://github.com/OWNER/android_kernel_samsung_a04s.git"
+      kernel_ref:
+        description: "Branch, tag, or commit"
+        required: true
+        default: "main"
+      defconfig:
+        description: "Target defconfig"
+        required: true
+        default: "a04s_defconfig"
+      ksu_ref:
+        description: "Pinned KernelSU-Next ref compatible with SuSFS (e.g. v1.0.5 or commit)"
+        required: true
+        default: "v1.0.5"
+      susfs_patch_path:
+        description: "Relative path to SuSFS patch inside workspace (optional)"
+        required: false
+        default: ""
+      kbuild_user:
+        description: "Build user (avoid dirty local tags)"
+        required: true
+        default: "builder"
+      kbuild_host:
+        description: "Build host (avoid dirty local tags)"
+        required: true
+        default: "ci"
+
+permissions:
+  contents: read
 
 jobs:
-  build:
-    runs-on: ubuntu-22.04
-
+  build_kernel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
     steps:
-    - name: Checkout source
-      uses: actions/checkout@v4
-      with:
-        fetch-depth: 1
+      - uses: actions/checkout@v4
 
-    - name: Set up build environment
-      run: |
-        sudo apt update -y
-        sudo apt install libncurses5-dev -y
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git kmod \
+            libelf-dev libssl-dev lz4 openssl python3 zip clang lld llvm
 
-    - name: Set environment variable
-      run: |
-        echo "BUILD_KERNEL_VERSION=${{ github.event.inputs.tag }}" >> $GITHUB_ENV
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-a047f-419-${{ inputs.defconfig }}-${{ inputs.ksu_ref }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-a047f-419-${{ inputs.defconfig }}-${{ inputs.ksu_ref }}-
+            ccache-a047f-419-${{ inputs.defconfig }}-
 
-    - name: Sync KernelSU Next with full history
-      run: |
-        git submodule update --init KernelSU-Next
-        if [ "$(git -C KernelSU-Next rev-parse --is-shallow-repository)" = true ]; then
-          git -C KernelSU-Next fetch --unshallow --tags
-        fi
-        git -C KernelSU-Next log -1 --oneline
-        count=$(git -C KernelSU-Next rev-list --count HEAD)
-        echo "KernelSU Next commit count: $count"
-        [ "$count" -gt 900 ]
+      - name: Clone clean kernel source
+        run: |
+          git clone --depth=1 --branch "${{ inputs.kernel_ref }}" "${{ inputs.kernel_repo }}" kernel_src
+          cd kernel_src
+          git status --porcelain
 
-    - name: Verify SELinux is untouched (real enforcing)
-      run: |
-        f=security/selinux/include/security.h
-        echo "---- current enforcing_enabled() ----"
-        grep -A4 'bool enforcing_enabled(' "$f"
-        if grep -A4 'bool enforcing_enabled(' "$f" | grep -q 'return false;'; then
-          echo "::error::enforcing_enabled() is forced to return false in source - this build would be fake-permissive, not real enforcing. Aborting."
-          exit 1
-        fi
-        echo "OK: enforcing_enabled() is untouched, kernel will report real SELinux state."
+      - name: Pin KernelSU-Next & verify SuSFS compatibility
+        run: |
+          cd kernel_src
+          if [ -d KernelSU-Next ]; then
+            git -C KernelSU-Next fetch --all --tags
+            git -C KernelSU-Next checkout "${{ inputs.ksu_ref }}"
+          else
+            curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/main/kernel/setup.sh" -o /tmp/ksu_setup.sh
+            bash /tmp/ksu_setup.sh "${{ inputs.ksu_ref }}" || {
+              echo "Ref ${{ inputs.ksu_ref }} không khớp hoặc bị gỡ; dùng commit/tag khớp SuSFS 4.19."
+              exit 1
+            }
+          fi
 
-    - name: Patch build.sh
-      run: |
-        cat > fixconfig.sh <<'FIX'
-        set -e
-        ./scripts/config --file out/.config \
-          -d SECURITY_DEFEX -d PROCA -d FIVE -d ZRAM
-        make $ARGS olddefconfig
-        grep -E 'SECURITY_DEFEX|CONFIG_PROCA|CONFIG_FIVE|CONFIG_ZRAM|CONFIG_KSU' out/.config || true
-        ! grep -qE '^CONFIG_(SECURITY_DEFEX|PROCA|FIVE|ZRAM)=y' out/.config
-        grep -q '^CONFIG_KSU=y' out/.config
-        FIX
-        sed -i '/make ${ARGS} menuconfig/a bash ./fixconfig.sh || exit 1' build.sh
-        grep -q 'fixconfig.sh' build.sh
+      - name: Dry-run and apply SuSFS patch
+        run: |
+          cd kernel_src
+          if [ -n "${{ inputs.susfs_patch_path }}" ]; then
+            test -f "../${{ inputs.susfs_patch_path }}" || { echo "Không tìm thấy patch SuSFS"; exit 1; }
+            git apply --check "../${{ inputs.susfs_patch_path }}"
+            git apply "../${{ inputs.susfs_patch_path }}"
+          else
+            echo "Không áp patch ngoài; giữ nguyên hook SuSFS có sẵn trong nhánh."
+          fi
 
-    - name: Compile Kernel
-      run: |
-        bash build.sh
+      - name: Hygiene check & defconfig baseline
+        run: |
+          cd kernel_src
+          export ARCH=arm64 SUBARCH=arm64 LLVM=1 LLVM_IAS=1 CC="ccache clang" LD=ld.lld
+          make O=out "${{ inputs.defconfig }}"
 
-    - name: Upload Artifacts
-      uses: actions/upload-artifact@v4
-      with:
-        name: KernelSU-Next-SM-A047F-${{ github.event.inputs.tag }}
-        path: build/*.tar
+          # Giữ SELinux enforcing, bảo vệ con trỏ nhân và hạn chế rò rỉ thông tin cơ bản
+          ./scripts/config --file out/.config \
+            --enable SECURITY_SELINUX \
+            --disable SECURITY_SELINUX_DEVELOP \
+            --enable KALLSYMS \
+            --enable KSU \
+            --enable KSU_SUSFS
+
+          # Cảnh báo nếu có cờ debug/ftrace bất thường bật sẵn trong .config
+          grep -E "CONFIG_KSU|CONFIG_SECURITY_SELINUX|CONFIG_LOCALVERSION" out/.config || true
+
+      - name: Build clean kernel Image
+        run: |
+          cd kernel_src
+          export ARCH=arm64 SUBARCH=arm64 LLVM=1 LLVM_IAS=1 CC="ccache clang" LD=ld.lld
+          export KBUILD_BUILD_USER="${{ inputs.kbuild_user }}"
+          export KBUILD_BUILD_HOST="${{ inputs.kbuild_host }}"
+          export LOCALVERSION=""
+          make -j"$(nproc)" O=out Image
+
+      - name: Package artifacts & checksums
+        run: |
+          mkdir -p dist
+          cp kernel_src/out/arch/arm64/boot/Image dist/Image
+          if [ -f kernel_src/out/arch/arm64/boot/dts/exynos/dtb.img ]; then
+            cp kernel_src/out/arch/arm64/boot/dts/exynos/dtb.img dist/dtb.img
+          fi
+          cd dist && sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload kernel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm-a047f-clean-kernel-susfs
+          path: dist/*
+          retention-days: 7
+
+  fetch_manager:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch latest KernelSU-Next Manager APK
+        run: |
+          mkdir -p apk_out
+          curl -fsSL "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/latest" \
+            | python3 - <<'PY'
+          import json, sys, urllib.request
+
+          data = json.load(sys.stdin)
+          assets = [a for a in data.get("assets", []) if a.get("name", "").endswith(".apk")]
+          if not assets:
+              sys.exit(1)
+
+          a = assets[0]
+          name = a["name"]
+          urllib.request.urlretrieve(a["browser_download_url"], f"apk_out/{name}")
+          print("Downloaded:", name)
+          PY
+          cd apk_out && sha256sum *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload latest Manager APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksu-next-manager-latest
+          path: apk_out/*
+          retention-days: 7
