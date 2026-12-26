@@ -123,11 +123,16 @@ jobs:
           TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" -o /tmp/ksu_setup.sh
           bash /tmp/ksu_setup.sh "$TAG"
-          test -d kernelsu || { echo "::error::setup.sh did not create the expected kernelsu/ directory. Aborting - nothing further will be built."; exit 1; }
+          # setup.sh clones the full repo into KernelSU-Next/ at the tree root,
+          # then creates drivers/kernelsu as a relative symlink into its
+          # kernel/ subdirectory - that symlink, not a root-level "kernelsu"
+          # directory, is what to check for.
+          test -e drivers/kernelsu || { echo "::error::setup.sh did not create drivers/kernelsu. Aborting - nothing further will be built."; exit 1; }
           grep -q 'kernelsu' drivers/Makefile || { echo "::error::setup.sh did not wire kernelsu/ into drivers/Makefile. Aborting."; exit 1; }
+          grep -q 'kernelsu' drivers/Kconfig || { echo "::error::setup.sh did not wire kernelsu/ into drivers/Kconfig. Aborting."; exit 1; }
           echo "KernelSU Next ($TAG) integrated via official setup.sh:"
-          git -C kernelsu rev-parse --short HEAD 2>/dev/null || true
-          echo "commit count: $(git -C kernelsu rev-list --count HEAD 2>/dev/null || echo unknown)"
+          git -C KernelSU-Next rev-parse --short HEAD 2>/dev/null || true
+          echo "commit count: $(git -C KernelSU-Next rev-list --count HEAD 2>/dev/null || echo unknown)"
 
       - name: Apply optional extra SuSFS patch (sus branch hooks are kept as-is)
         run: |
