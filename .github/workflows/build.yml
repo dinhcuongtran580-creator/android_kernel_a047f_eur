@@ -146,10 +146,11 @@ jobs:
           fi
           [ -n "$KMAKE_REL" ] || { echo "::error::No Makefile found inside KernelSU-Next"; exit 1; }
 
+          export KCFG_REL
           KSU_SYM=$(python3 - <<'PY'
-          import re
-          path = "${KCFG_REL}"
-          with open(os.environ["KCFG_REL"], encoding="utf-8", errors="ignore") as f:
+          import os, re
+          path = os.environ["KCFG_REL"]
+          with open(path, encoding="utf-8", errors="ignore") as f:
               txt = f.read()
           syms = re.findall(r'^\s*(?:menu)?config\s+(KSU[A-Z0-9_]*)\s*$', txt, flags=re.M)
           for pref in ("KSU", "KSU_NEXT"):
@@ -160,7 +161,7 @@ jobs:
           PY
           )
 
-          echo "Detected Kconfig: $KCFG_REL | Makefile dir: $KMAKE_REL \vert{} Symbol:$KSU_SYM"
+          echo "Detected Kconfig: $KCFG_REL | Makefile dir: $KMAKE_REL | Symbol: $KSU_SYM"
           echo "KSU_SYM=$KSU_SYM" >> "$GITHUB_ENV"
 
           if ! grep -rqF "$KCFG_REL" drivers/Kconfig 2>/dev/null; then
