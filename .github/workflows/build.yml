@@ -119,11 +119,11 @@ jobs:
           set -euo pipefail
           cd kernel_src
           if ! grep -rq 'KernelSU-Next/kernel/Kconfig' drivers/Kconfig 2>/dev/null; then
-            echo "::error::drivers/Kconfig does not source KernelSU-Next/kernel/Kconfig - this KernelSU-Next ref is likely incompatible with the 'sus' branch's wiring. Try ksu_ref=v1.0.5 (the version this branch was built against)."
+            echo "::error::drivers/Kconfig does not source KernelSU-Next/kernel/Kconfig - this KernelSU-Next ref (${{ needs.resolve_ksu.outputs.tag_name }}) may be incompatible with the '${{ inputs.kernel_ref }}' branch's wiring."
             exit 1
           fi
           if ! grep -rq 'KernelSU-Next/kernel' drivers/Makefile 2>/dev/null; then
-            echo "::error::drivers/Makefile does not reference KernelSU-Next/kernel - wiring mismatch. Try ksu_ref=v1.0.5."
+            echo "::error::drivers/Makefile does not reference KernelSU-Next/kernel - wiring mismatch."
             exit 1
           fi
           echo "KernelSU-Next wiring looks compatible with this source tree."
