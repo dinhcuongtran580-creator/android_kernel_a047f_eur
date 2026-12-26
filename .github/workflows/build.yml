@@ -49,7 +49,6 @@ jobs:
             exit 0
           fi
 
-          TAG=""
           if curl -fsSL --retry 3 --retry-delay 2 \
               -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
               ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
@@ -103,71 +102,32 @@ jobs:
           test -x kernel_src/toolchain/clang/host/linux-x86/clang-r353983c/bin/clang \
             || { echo "::error::bundled clang-r353983c toolchain missing at the expected path"; exit 1; }
 
-      - name: Pin KernelSU-Next to resolved tag
+      - name: Clean any previous manual KernelSU-Next integration
         run: |
           set -euo pipefail
           cd kernel_src
+          # Remove the old hand-wired integration (a plain clone into
+          # KernelSU-Next/ plus matching lines the kernel maintainer wrote by
+          # hand for one specific old version). Mixing that with the official
+          # setup.sh below would register CONFIG_KSU twice from two different
+          # driver directories - leave exactly one integration path in place.
           rm -rf KernelSU-Next
-          git clone "https://github.com/KernelSU-Next/KernelSU-Next.git" KernelSU-Next
-          git -C KernelSU-Next fetch --tags origin
-          git -C KernelSU-Next checkout --force "${{ needs.resolve_ksu.outputs.tag_name }}"
-          git -C KernelSU-Next rev-parse --short HEAD
-          echo "KernelSU Next commit count: $(git -C KernelSU-Next rev-list --count HEAD)"
+          sed -i '/KernelSU-Next/d' drivers/Kconfig 2>/dev/null || true
+          sed -i '/KernelSU-Next/d' drivers/Makefile 2>/dev/null || true
+          git status --porcelain drivers/Kconfig drivers/Makefile || true
 
-      - name: Wire KernelSU-Next dynamically (relative to drivers/)
+      - name: Integrate KernelSU-Next via its own official setup.sh
         run: |
           set -euo pipefail
           cd kernel_src
-
-          KCFG_REL=$(python3 - <<'PY'
-          import os
-          for c in ("KernelSU-Next/kernel/Kconfig", "KernelSU-Next/Kconfig"):
-              if os.path.isfile(c):
-                  print(c)
-                  raise SystemExit(0)
-          for root, _, files in os.walk("KernelSU-Next"):
-              if "Kconfig" in files:
-                  print(os.path.join(root, "Kconfig"))
-                  raise SystemExit(0)
-          raise SystemExit(1)
-          PY
-          )
-          [ -n "$KCFG_REL" ] || { echo "::error::No Kconfig found inside KernelSU-Next"; exit 1; }
-
-          KDIR_REL="$(dirname "$KCFG_REL")"
-          KMAKE_REL="$KDIR_REL"
-          [ -f "$KMAKE_REL/Makefile" ] || KMAKE_REL="KernelSU-Next/kernel"
-          test -f "$KMAKE_REL/Makefile" || { echo "::error::No Makefile found inside KernelSU-Next"; exit 1; }
-
-          # Kbuild evaluates `source` and `obj-*` inside drivers/ relative to drivers/
-          KCFG_DRV="../${KCFG_REL}"
-          KMAKE_DRV="../${KMAKE_REL}"
-
-          export KCFG_REL
-          KSU_SYM=$(python3 - <<'PY'
-          import os, re
-          with open(os.environ["KCFG_REL"], encoding="utf-8", errors="ignore") as f:
-              txt = f.read()
-          syms = re.findall(r'^\s*(?:menu)?config\s+(KSU[A-Z0-9_]*)\s*$', txt, flags=re.M)
-          for pref in ("KSU", "KSU_NEXT"):
-              if pref in syms:
-                  print(pref)
-                  raise SystemExit(0)
-          print(syms[0] if syms else "KSU")
-          PY
-          )
-
-          echo "Detected Kconfig: $KCFG_REL (drivers: $KCFG_DRV) | Makefile: $KMAKE_REL (drivers: $KMAKE_DRV) | Symbol: $KSU_SYM"
-          echo "KSU_SYM=$KSU_SYM" >> "$GITHUB_ENV"
-
-          if ! grep -rqF "$KCFG_DRV" drivers/Kconfig 2>/dev/null; then
-            printf '\nsource "%s"\n' "$KCFG_DRV" >> drivers/Kconfig
-          fi
-          if ! grep -rqF "$KMAKE_DRV" drivers/Makefile 2>/dev/null; then
-            printf '\nobj-$(CONFIG_%s) += %s/\n' "$KSU_SYM" "$KMAKE_DRV" >> drivers/Makefile
-          fi
-
-          grep -rnE 'KernelSU-Next|KSU' drivers/Kconfig drivers/Makefile || true
+          TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" -o /tmp/ksu_setup.sh
+          bash /tmp/ksu_setup.sh "$TAG"
+          test -d kernelsu || { echo "::error::setup.sh did not create the expected kernelsu/ directory. Aborting - nothing further will be built."; exit 1; }
+          grep -q 'kernelsu' drivers/Makefile || { echo "::error::setup.sh did not wire kernelsu/ into drivers/Makefile. Aborting."; exit 1; }
+          echo "KernelSU Next ($TAG) integrated via official setup.sh:"
+          git -C kernelsu rev-parse --short HEAD 2>/dev/null || true
+          echo "commit count: $(git -C kernelsu rev-list --count HEAD 2>/dev/null || echo unknown)"
 
       - name: Apply optional extra SuSFS patch (sus branch hooks are kept as-is)
         run: |
@@ -206,17 +166,18 @@ jobs:
           make "${ARGS[@]}" exynos850-a04sxx_defconfig a04s.config version.config
 
           ./scripts/config --file out/.config \
-            -d SECURITY_SELINUX_DEVELOP -d SECURITY_DEFEX -d PROCA -d FIVE -e "${KSU_SYM}"
+            -d SECURITY_SELINUX_DEVELOP -d SECURITY_DEFEX -d PROCA -d FIVE -e KSU
           if grep -rl 'KSU_SUSFS' --include='Kconfig*' . >/dev/null 2>&1; then
             ./scripts/config --file out/.config -e KSU_SUSFS
           else
             echo "No CONFIG_KSU_SUSFS symbol found in this source tree - leaving SuSFS config untouched."
           fi
+          # ZRAM is intentionally left exactly as a04s.config set it - not forced either way.
           make "${ARGS[@]}" olddefconfig
 
           echo "---- resulting config (key options) ----"
-          grep -iE "CONFIG_(KSU|${KSU_SYM})|SELINUX_DEVELOP|SECURITY_DEFEX|CONFIG_PROCA|CONFIG_FIVE|CONFIG_ZRAM|CONFIG_LOCALVERSION" out/.config || true
-          grep -q "^CONFIG_${KSU_SYM}=y" out/.config
+          grep -E 'CONFIG_KSU=|CONFIG_KSU_SUSFS|SELINUX_DEVELOP|SECURITY_DEFEX|CONFIG_PROCA|CONFIG_FIVE|CONFIG_ZRAM|CONFIG_LOCALVERSION' out/.config || true
+          grep -q '^CONFIG_KSU=y' out/.config
           ! grep -qE '^CONFIG_(SECURITY_DEFEX|PROCA|FIVE)=y' out/.config
           grep -q '^# CONFIG_SECURITY_SELINUX_DEVELOP is not set' out/.config
 
@@ -395,11 +356,10 @@ jobs:
           python3 - <<'PY'
           import json, urllib.request
           data = json.load(open("/tmp/ksu_release.json", encoding="utf-8"))
-          assets = [a for a in data.get("assets", []) if a.get("name", "").lower().endswith(".apk")]
+          assets = [a for a in data.get("assets", []) if a.get("name", "").endswith(".apk")]
           assert assets, "No APK asset found for this tag"
-          non_debug = [a for a in assets if "debug" not in a["name"].lower()] or assets
-          spoofed = [a for a in non_debug if "spoof" in a["name"].lower()]
-          chosen = (spoofed or non_debug)[0]
+          preferred = [a for a in assets if "release" in a["name"].lower() and "debug" not in a["name"].lower()]
+          chosen = (preferred or assets)[0]
           req = urllib.request.Request(chosen["browser_download_url"], headers={"User-Agent": "sm-a047f-ci"})
           with urllib.request.urlopen(req, timeout=60) as resp, open(f"apk_out/{chosen['name']}", "wb") as out:
               out.write(resp.read())
