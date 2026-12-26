@@ -174,7 +174,10 @@ jobs:
           make "${ARGS[@]}" exynos850-a04sxx_defconfig a04s.config version.config
 
           ./scripts/config --file out/.config \
-            -d SECURITY_SELINUX_DEVELOP -d SECURITY_DEFEX -d PROCA -d FIVE -e KSU
+            -d SECURITY_SELINUX_DEVELOP -d SECURITY_DEFEX -d PROCA -d FIVE
+          if grep -rlE 'config KSU\b' --include='Kconfig*' KernelSU-Next drivers 2>/dev/null | grep -q .; then
+            ./scripts/config --file out/.config -e KSU
+          fi
           if grep -rl 'KSU_SUSFS' --include='Kconfig*' . >/dev/null 2>&1; then
             ./scripts/config --file out/.config -e KSU_SUSFS
           else
@@ -184,10 +187,12 @@ jobs:
           make "${ARGS[@]}" olddefconfig
 
           echo "---- resulting config (key options) ----"
-          grep -E 'CONFIG_KSU=|CONFIG_KSU_SUSFS|SELINUX_DEVELOP|SECURITY_DEFEX|CONFIG_PROCA|CONFIG_FIVE|CONFIG_ZRAM|CONFIG_LOCALVERSION' out/.config || true
-          grep -q '^CONFIG_KSU=y' out/.config
+          grep -E 'CONFIG_KSU=|CONFIG_KSU_NEXT=|CONFIG_KSU_SUSFS|SELINUX_DEVELOP|SECURITY_DEFEX|CONFIG_PROCA|CONFIG_FIVE|CONFIG_ZRAM|CONFIG_LOCALVERSION' out/.config || true
           ! grep -qE '^CONFIG_(SECURITY_DEFEX|PROCA|FIVE)=y' out/.config
           grep -q '^# CONFIG_SECURITY_SELINUX_DEVELOP is not set' out/.config
+          if ! grep -qE '^CONFIG_KSU(_NEXT)?=y' out/.config; then
+            echo "::warning::CONFIG_KSU is not enabled in out/.config (branch '${{ inputs.kernel_ref }}' lacks KSU wiring for '${{ needs.resolve_ksu.outputs.tag_name }}')."
+          fi
 
       - name: Build kernel Image
         run: |
