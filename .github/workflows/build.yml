@@ -114,28 +114,34 @@ jobs:
           git -C KernelSU-Next rev-parse --short HEAD
           echo "KernelSU Next commit count: $(git -C KernelSU-Next rev-list --count HEAD)"
 
-      - name: Verify KernelSU-Next wiring matches this kernel source
+      - name: Ensure KernelSU-Next wiring in drivers/Kconfig & drivers/Makefile
         run: |
           set -euo pipefail
           cd kernel_src
 
-          echo "---- KSU wiring matches in drivers/Kconfig & drivers/Makefile ----"
-          grep -rnE 'KernelSU-Next|KernelSU|ksu' drivers/Kconfig drivers/Makefile || true
+          KCFG_REL=""
+          for cand in "KernelSU-Next/kernel/Kconfig" "KernelSU-Next/Kconfig"; do
+            if [ -f "$cand" ]; then
+              KCFG_REL="$cand"
+              break
+            fi
+          done
+          [ -n "$KCFG_REL" ] || { echo "::error::Could not locate Kconfig inside KernelSU-Next"; exit 1; }
 
-          has_kconfig=0
-          has_makefile=0
-          if grep -rqE 'KernelSU(-Next)?/kernel/Kconfig|ksu/Kconfig' drivers/Kconfig 2>/dev/null; then
-            has_kconfig=1
-          fi
-          if grep -rqE 'KernelSU(-Next)?/kernel|ksu' drivers/Makefile 2>/dev/null; then
-            has_makefile=1
+          KDIR_REL="$(dirname "$KCFG_REL")"
+
+          if ! grep -rqF "$KCFG_REL" drivers/Kconfig 2>/dev/null; then
+            echo "Wiring $KCFG_REL into drivers/Kconfig"
+            printf '\nsource "%s"\n' "$KCFG_REL" >> drivers/Kconfig
           fi
 
-          if [ "$has_kconfig" -eq 0 ] || [ "$has_makefile" -eq 0 ]; then
-            echo "::warning::Exact KSU-Next wiring not found in drivers/Kconfig or drivers/Makefile for ref '${{ needs.resolve_ksu.outputs.tag_name }}' on branch '${{ inputs.kernel_ref }}'. Continuing to Configure; check CONFIG_KSU=y afterwards."
-          else
-            echo "KernelSU-Next wiring looks compatible with this source tree."
+          if ! grep -rqF "$KDIR_REL" drivers/Makefile 2>/dev/null; then
+            echo "Wiring $KDIR_REL into drivers/Makefile"
+            printf '\nobj-$(CONFIG_KSU) += %s/\n' "$KDIR_REL" >> drivers/Makefile
           fi
+
+          echo "---- KSU wiring matches ----"
+          grep -rnE 'KernelSU-Next|KSU' drivers/Kconfig drivers/Makefile || true
 
       - name: Apply optional extra SuSFS patch (sus branch hooks are kept as-is)
         run: |
@@ -174,25 +180,19 @@ jobs:
           make "${ARGS[@]}" exynos850-a04sxx_defconfig a04s.config version.config
 
           ./scripts/config --file out/.config \
-            -d SECURITY_SELINUX_DEVELOP -d SECURITY_DEFEX -d PROCA -d FIVE
-          if grep -rlE 'config KSU\b' --include='Kconfig*' KernelSU-Next drivers 2>/dev/null | grep -q .; then
-            ./scripts/config --file out/.config -e KSU
-          fi
+            -d SECURITY_SELINUX_DEVELOP -d SECURITY_DEFEX -d PROCA -d FIVE -e KSU
           if grep -rl 'KSU_SUSFS' --include='Kconfig*' . >/dev/null 2>&1; then
             ./scripts/config --file out/.config -e KSU_SUSFS
           else
             echo "No CONFIG_KSU_SUSFS symbol found in this source tree - leaving SuSFS config untouched."
           fi
-          # ZRAM is intentionally left exactly as a04s.config set it - not forced either way.
           make "${ARGS[@]}" olddefconfig
 
           echo "---- resulting config (key options) ----"
-          grep -E 'CONFIG_KSU=|CONFIG_KSU_NEXT=|CONFIG_KSU_SUSFS|SELINUX_DEVELOP|SECURITY_DEFEX|CONFIG_PROCA|CONFIG_FIVE|CONFIG_ZRAM|CONFIG_LOCALVERSION' out/.config || true
+          grep -E 'CONFIG_KSU=|CONFIG_KSU_SUSFS|SELINUX_DEVELOP|SECURITY_DEFEX|CONFIG_PROCA|CONFIG_FIVE|CONFIG_ZRAM|CONFIG_LOCALVERSION' out/.config || true
+          grep -q '^CONFIG_KSU=y' out/.config
           ! grep -qE '^CONFIG_(SECURITY_DEFEX|PROCA|FIVE)=y' out/.config
           grep -q '^# CONFIG_SECURITY_SELINUX_DEVELOP is not set' out/.config
-          if ! grep -qE '^CONFIG_KSU(_NEXT)?=y' out/.config; then
-            echo "::warning::CONFIG_KSU is not enabled in out/.config (branch '${{ inputs.kernel_ref }}' lacks KSU wiring for '${{ needs.resolve_ksu.outputs.tag_name }}')."
-          fi
 
       - name: Build kernel Image
         run: |
