@@ -114,6 +114,20 @@ jobs:
           git -C KernelSU-Next rev-parse --short HEAD
           echo "KernelSU Next commit count: $(git -C KernelSU-Next rev-list --count HEAD)"
 
+      - name: Verify KernelSU-Next wiring matches this kernel source
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          if ! grep -rq 'KernelSU-Next/kernel/Kconfig' drivers/Kconfig 2>/dev/null; then
+            echo "::error::drivers/Kconfig does not source KernelSU-Next/kernel/Kconfig - this KernelSU-Next ref is likely incompatible with the 'sus' branch's wiring. Try ksu_ref=v1.0.5 (the version this branch was built against)."
+            exit 1
+          fi
+          if ! grep -rq 'KernelSU-Next/kernel' drivers/Makefile 2>/dev/null; then
+            echo "::error::drivers/Makefile does not reference KernelSU-Next/kernel - wiring mismatch. Try ksu_ref=v1.0.5."
+            exit 1
+          fi
+          echo "KernelSU-Next wiring looks compatible with this source tree."
+
       - name: Apply optional extra SuSFS patch (sus branch hooks are kept as-is)
         run: |
           set -euo pipefail
