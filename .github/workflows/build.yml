@@ -134,6 +134,11 @@ jobs:
           git -C KernelSU-Next rev-parse --short HEAD 2>/dev/null || true
           echo "commit count: $(git -C KernelSU-Next rev-list --count HEAD 2>/dev/null || echo unknown)"
 
+          echo "---- KernelSU-Next Kconfig (this exact tag) ----"
+          cat KernelSU-Next/kernel/Kconfig
+          echo "---- hook-mode related options (grep) ----"
+          grep -B2 -A6 -iE 'hook|kprobe' KernelSU-Next/kernel/Kconfig || true
+
       - name: Apply optional extra SuSFS patch (sus branch hooks are kept as-is)
         run: |
           set -euo pipefail
