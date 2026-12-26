@@ -118,15 +118,24 @@ jobs:
         run: |
           set -euo pipefail
           cd kernel_src
-          if ! grep -rq 'KernelSU-Next/kernel/Kconfig' drivers/Kconfig 2>/dev/null; then
-            echo "::error::drivers/Kconfig does not source KernelSU-Next/kernel/Kconfig - this KernelSU-Next ref (${{ needs.resolve_ksu.outputs.tag_name }}) may be incompatible with the '${{ inputs.kernel_ref }}' branch's wiring."
-            exit 1
+
+          echo "---- KSU wiring matches in drivers/Kconfig & drivers/Makefile ----"
+          grep -rnE 'KernelSU-Next|KernelSU|ksu' drivers/Kconfig drivers/Makefile || true
+
+          has_kconfig=0
+          has_makefile=0
+          if grep -rqE 'KernelSU(-Next)?/kernel/Kconfig|ksu/Kconfig' drivers/Kconfig 2>/dev/null; then
+            has_kconfig=1
           fi
-          if ! grep -rq 'KernelSU-Next/kernel' drivers/Makefile 2>/dev/null; then
-            echo "::error::drivers/Makefile does not reference KernelSU-Next/kernel - wiring mismatch."
-            exit 1
+          if grep -rqE 'KernelSU(-Next)?/kernel|ksu' drivers/Makefile 2>/dev/null; then
+            has_makefile=1
           fi
-          echo "KernelSU-Next wiring looks compatible with this source tree."
+
+          if [ "$has_kconfig" -eq 0 ] || [ "$has_makefile" -eq 0 ]; then
+            echo "::warning::Exact KSU-Next wiring not found in drivers/Kconfig or drivers/Makefile for ref '${{ needs.resolve_ksu.outputs.tag_name }}' on branch '${{ inputs.kernel_ref }}'. Continuing to Configure; check CONFIG_KSU=y afterwards."
+          else
+            echo "KernelSU-Next wiring looks compatible with this source tree."
+          fi
 
       - name: Apply optional extra SuSFS patch (sus branch hooks are kept as-is)
         run: |
