@@ -11,10 +11,14 @@ on:
         description: "Branch, tag, or commit"
         required: true
         default: "sus"
+      ksu_repo:
+        description: "KernelSU-Next repo as owner/name. Default is pershoot/KernelSU-Next (carries CONFIG_KSU_MANUAL_HOOK, avoids KPROBES - needed on Exynos 850 EL3 .text protection). NOTE: this fork's own maintainer has said it is not production-ready - use at your own risk. The upstream KernelSU-Next/KernelSU-Next repo's current Kconfig hard-requires KPROBES, which a04s.config explicitly disables."
+        required: true
+        default: "pershoot/KernelSU-Next"
       ksu_ref:
-        description: "KernelSU-Next tag/branch/commit ('latest' resolves the newest non-prerelease release)"
+        description: "KernelSU-Next tag/branch/commit ('latest' only works against the official KernelSU-Next/KernelSU-Next repo). For the pershoot fork, dev-susfs is its SuSFS-integrated branch."
         required: false
-        default: "latest"
+        default: "dev-susfs"
       susfs_patch_path:
         description: "Relative path to an optional extra SuSFS patch inside the workspace"
         required: false
@@ -44,9 +48,14 @@ jobs:
         run: |
           set -euo pipefail
           REF="${{ inputs.ksu_ref }}"
+          REPO="${{ inputs.ksu_repo }}"
           if [ "$REF" != "latest" ]; then
             echo "tag_name=$REF" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+          if [ "$REPO" != "KernelSU-Next/KernelSU-Next" ]; then
+            echo "::error::ksu_ref=latest only resolves releases for the official KernelSU-Next/KernelSU-Next repo. For ksu_repo=$REPO, set ksu_ref explicitly to a branch/tag/commit (e.g. dev-susfs)."
+            exit 1
           fi
 
           if curl -fsSL --retry 3 --retry-delay 2 \
@@ -121,7 +130,16 @@ jobs:
           set -euo pipefail
           cd kernel_src
           TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
-          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" -o /tmp/ksu_setup.sh
+          REPO="${{ inputs.ksu_repo }}"
+          # setup.sh hardcodes which repo it clones INSIDE the script itself
+          # (an OWNER/REPO variable near the top), so we must fetch the copy
+          # that lives inside the target fork/branch, not always the
+          # upstream one - otherwise it would silently integrate the wrong
+          # source regardless of ksu_repo.
+          curl -LSs "https://raw.githubusercontent.com/${REPO}/${TAG}/kernel/setup.sh" -o /tmp/ksu_setup.sh
+          grep -q 'OWNER=' /tmp/ksu_setup.sh || { echo "::error::could not fetch kernel/setup.sh from ${REPO}@${TAG} - check ksu_repo/ksu_ref are correct."; exit 1; }
+          echo "---- setup.sh OWNER/REPO it will clone from ----"
+          grep -E '^(OWNER|REPO)=' /tmp/ksu_setup.sh
           bash /tmp/ksu_setup.sh "$TAG"
           # setup.sh clones the full repo into KernelSU-Next/ at the tree root,
           # then creates drivers/kernelsu as a relative symlink into its
@@ -357,11 +375,17 @@ jobs:
           set -euo pipefail
           rm -rf apk_out && mkdir -p apk_out
           TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
+          REPO="${{ inputs.ksu_repo }}"
+          # Forks (e.g. pershoot/KernelSU-Next) often don't publish a normal
+          # GitHub Release for a plain branch ref like dev-susfs - their
+          # manager APK may only come from a separate CI workflow's build
+          # artifacts instead. This call is best-effort (continue-on-error
+          # is set on the job) and may legitimately find nothing for such refs.
           curl -fsSL --retry 3 --retry-delay 2 \
             -H "Accept: application/vnd.github+json" \
             -H "User-Agent: sm-a047f-ci" \
             ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
-            "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/tags/${TAG}" \
+            "https://api.github.com/repos/${REPO}/releases/tags/${TAG}" \
             -o /tmp/ksu_release.json
           python3 - <<'PY'
           import json, urllib.request
