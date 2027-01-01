@@ -111,6 +111,3351 @@ jobs:
           test -x kernel_src/toolchain/clang/host/linux-x86/clang-r353983c/bin/clang \
             || { echo "::error::bundled clang-r353983c toolchain missing at the expected path"; exit 1; }
 
+      - name: Survey hand-patched VFS hook points (before any cleanup)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          echo "---- files referencing ksu_hook.h or KernelSU-Next directly ----"
+          grep -rln 'ksu_hook\.h\|KernelSU-Next' --include='*.c' --include='*.h' . 2>/dev/null || echo "(none found)"
+          echo "---- context around each include ----"
+          grep -rn -B3 -A1 'ksu_hook\.h' --include='*.c' . 2>/dev/null || true
+
+      - name: Clean any previous manual KernelSU-Next integration
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          # Remove the old hand-wired integration (a plain clone into
+          # KernelSU-Next/ plus matching lines the kernel maintainer wrote by
+          # hand for one specific old version). Mixing that with the official
+          # setup.sh below would register CONFIG_KSU twice from two different
+          # driver directories - leave exactly one integration path in place.
+          rm -rf KernelSU-Next
+          sed -i '/KernelSU-Next/d' drivers/Kconfig 2>/dev/null || true
+          sed -i '/KernelSU-Next/d' drivers/Makefile 2>/dev/null || true
+          git status --porcelain drivers/Kconfig drivers/Makefile || true
+
+      - name: Integrate KernelSU-Next via its own official setup.sh
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
+          REPO="${{ inputs.ksu_repo }}"
+          # setup.sh hardcodes which repo it clones INSIDE the script itself
+          # (an OWNER/REPO variable near the top), so we must fetch the copy
+          # that lives inside the target fork/branch, not always the
+          # upstream one - otherwise it would silently integrate the wrong
+          # source regardless of ksu_repo.
+          curl -LSs "https://raw.githubusercontent.com/${REPO}/${TAG}/kernel/setup.sh" -o /tmp/ksu_setup.sh
+          grep -q 'OWNER=' /tmp/ksu_setup.sh || { echo "::error::could not fetch kernel/setup.sh from ${REPO}@${TAG} - check ksu_repo/ksu_ref are correct."; exit 1; }
+          echo "---- setup.sh OWNER/REPO it will clone from ----"
+          grep -E '^(OWNER|REPO)=' /tmp/ksu_setup.sh
+          bash /tmp/ksu_setup.sh "$TAG"
+          # setup.sh clones the full repo into KernelSU-Next/ at the tree root,
+          # then creates drivers/kernelsu as a relative symlink into its
+          # kernel/ subdirectory - that symlink, not a root-level "kernelsu"
+          # directory, is what to check for.
+          test -e drivers/kernelsu || { echo "::error::setup.sh did not create drivers/kernelsu. Aborting - nothing further will be built."; exit 1; }
+          grep -q 'kernelsu' drivers/Makefile || { echo "::error::setup.sh did not wire kernelsu/ into drivers/Makefile. Aborting."; exit 1; }
+          grep -q 'kernelsu' drivers/Kconfig || { echo "::error::setup.sh did not wire kernelsu/ into drivers/Kconfig. Aborting."; exit 1; }
+          echo "KernelSU Next ($TAG) integrated via official setup.sh:"
+          git -C KernelSU-Next rev-parse --short HEAD 2>/dev/null || true
+          echo "commit count: $(git -C KernelSU-Next rev-list --count HEAD 2>/dev/null || echo unknown)"
+
+          echo "---- KernelSU-Next Kconfig (this exact tag) ----"
+          cat KernelSU-Next/kernel/Kconfig
+          echo "---- hook-mode related options (grep) ----"
+          grep -B2 -A6 -iE 'hook|kprobe' KernelSU-Next/kernel/Kconfig || true
+
+      - name: Apply optional extra SuSFS patch (sus branch hooks are kept as-is)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          if [ -n "${{ inputs.susfs_patch_path }}" ]; then
+            test -f "../${{ inputs.susfs_patch_path }}" || { echo "::error::patch not found: ${{ inputs.susfs_patch_path }}"; exit 1; }
+            git apply --check "../${{ inputs.susfs_patch_path }}"
+            git apply "../${{ inputs.susfs_patch_path }}"
+            echo "Extra SuSFS patch applied."
+          else
+            echo "No extra patch given - keeping the sus branch's existing SuSFS hooks untouched."
+          fi
+
+      - name: Set up build environment
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          echo "RDIR=$(pwd)" >> "$GITHUB_ENV"
+          echo "ARCH=arm64" >> "$GITHUB_ENV"
+          echo "PLATFORM_VERSION=12" >> "$GITHUB_ENV"
+          echo "ANDROID_MAJOR_VERSION=s" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_USER=${{ inputs.kbuild_user }}" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_HOST=${{ inputs.kbuild_host }}" >> "$GITHUB_ENV"
+          echo "BUILD_CROSS_COMPILE=$(pwd)/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-" >> "$GITHUB_ENV"
+          echo "BUILD_CC=$(pwd)/toolchain/clang/host/linux-x86/clang-r353983c/bin/clang" >> "$GITHUB_ENV"
+
+      - name: Configure (the repo's own 3 config fragments)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          mkdir -p out
+          echo -e "CONFIG_LOCALVERSION_AUTO=n\nCONFIG_LOCALVERSION=\"-${KBUILD_BUILD_USER}\"\n" > arch/arm64/configs/version.config
+          ARGS=(-C "$(pwd)" O="$(pwd)/out" ARCH=arm64 CROSS_COMPILE="$BUILD_CROSS_COMPILE" CC="$BUILD_CC")
+
+          make "${ARGS[@]}" exynos850-a04sxx_defconfig a04s.config version.config
+
+          ./scripts/config --file out/.config \
+            -d SECURITY_SELINUX_DEVELOP -d SECURITY_DEFEX -d PROCA -d FIVE -e KSU
+          if grep -rl 'KSU_SUSFS' --include='Kconfig*' . >/dev/null 2>&1; then
+            ./scripts/config --file out/.config -e KSU_SUSFS
+          else
+            echo "No CONFIG_KSU_SUSFS symbol found in this source tree - leaving SuSFS config untouched."
+          fi
+          # ZRAM is intentionally left exactly as a04s.config set it - not forced either way.
+          make "${ARGS[@]}" olddefconfig
+
+          echo "---- resulting config (key options) ----"
+          grep -E 'CONFIG_KSU=|CONFIG_KSU_SUSFS|SELINUX_DEVELOP|SECURITY_DEFEX|CONFIG_PROCA|CONFIG_FIVE|CONFIG_ZRAM|CONFIG_LOCALVERSION' out/.config || true
+          grep -q '^CONFIG_KSU=y' out/.config
+          ! grep -qE '^CONFIG_(SECURITY_DEFEX|PROCA|FIVE)=y' out/.config
+          grep -q '^# CONFIG_SECURITY_SELINUX_DEVELOP is not set' out/.config
+
+      - name: Build kernel Image
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          ARGS=(-C "$(pwd)" O="$(pwd)/out" ARCH=arm64 CROSS_COMPILE="$BUILD_CROSS_COMPILE" CC="$BUILD_CC")
+
+          set +e
+          make "${ARGS[@]}" -j4 Image >/tmp/build.log 2>&1
+          status=$?
+          set -e
+
+          if [ $status -ne 0 ]; then
+            echo "::warning::-j4 build failed, retrying with -j2"
+            set +e
+            make "${ARGS[@]}" -j2 Image >/tmp/build.log 2>&1
+            status=$?
+            set -e
+          fi
+
+          if [ $status -ne 0 ]; then
+            echo "=== FIRST REAL ERRORS ==="
+            grep -nE "(^|: )error:|Error [0-9]|undefined reference|multiple definition|ld\.lld:|FAILED" /tmp/build.log | head -n 40 || true
+            echo "=== LAST 60 LINES ==="
+            tail -n 60 /tmp/build.log || true
+            exit 1
+          fi
+
+          test -f out/arch/arm64/boot/Image
+
+      - name: Fetch magiskboot (official Magisk release, never dd/od manual unpack)
+        run: |
+          set -euo pipefail
+          mkdir -p tools_out
+          if [ -f kernel_src/tools/magiskboot ]; then
+            echo "Using magiskboot bundled in the kernel repo."
+            cp kernel_src/tools/magiskboot tools_out/magiskboot
+          else
+            echo "Fetching magiskboot from the latest topjohnwu/Magisk release..."
+            curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              "https://api.github.com/repos/topjohnwu/Magisk/releases/latest" -o /tmp/magisk_release.json
+            apk_url=$(python3 -c "
+          import json
+          d = json.load(open('/tmp/magisk_release.json', encoding='utf-8'))
+          a = [x for x in d.get('assets', []) if x.get('name','').endswith('.apk')]
+          assert a, 'no apk asset in latest Magisk release'
+          print(a[0]['browser_download_url'])
+          ")
+            curl -fsSL --retry 3 --retry-delay 2 "$apk_url" -o /tmp/Magisk.apk
+            unzip -p /tmp/Magisk.apk lib/arm64-v8a/libmagiskboot.so > tools_out/magiskboot
+          fi
+          chmod 755 tools_out/magiskboot
+          test -s tools_out/magiskboot
+
+      - name: Package TWRP flashable zip (keeps stock ramdisk via magiskboot)
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist/zip/META-INF/com/google/android dist/zip/tools
+          cp kernel_src/out/arch/arm64/boot/Image dist/Image
+          cp kernel_src/out/arch/arm64/boot/Image dist/zip/Image
+          cp tools_out/magiskboot dist/zip/tools/magiskboot
+
+          cat > dist/zip/META-INF/com/google/android/updater-script <<'EOF'
+          #
+          EOF
+
+          cat > dist/zip/META-INF/com/google/android/update-binary <<'SH'
+          #!/sbin/sh
+          OUTFD=$2
+          ZIP=$3
+          ui_print() { echo -e "ui_print $1\nui_print " > /proc/self/fd/$OUTFD; }
+          abort() { ui_print "$1"; ui_print "ABORTED. Nothing was written to the boot partition."; exit 1; }
+
+          BOOT_DST="/dev/block/by-name/boot"
+          WORK=/tmp/a047f_kernel_swap
+          BK_DIR=/sdcard/SM-A047F-Kernel-Backup
+          TS=$(date +%Y%m%d_%H%M%S 2>/dev/null || echo now)
+          BACKUP="$BK_DIR/boot_backup_${TS}.img"
+
+          ui_print "=========================================="
+          ui_print "  SM-A047F kernel swap (magiskboot, stock ramdisk kept)"
+          ui_print "=========================================="
+
+          [ -e "$BOOT_DST" ] || abort "ERROR: $BOOT_DST not found."
+          rm -rf "$WORK"; mkdir -p "$WORK" "$BK_DIR"
+
+          unzip -o "$ZIP" tools/magiskboot Image -d "$WORK" >/dev/null 2>&1
+          MAGISKBOOT="$WORK/tools/magiskboot"
+          [ -x "$MAGISKBOOT" ] || chmod 755 "$MAGISKBOOT" 2>/dev/null
+          [ -x "$MAGISKBOOT" ] || abort "ERROR: magiskboot missing or not executable inside this zip."
+          [ -f "$WORK/Image" ] || abort "ERROR: Image missing inside this zip."
+
+          ui_print "[1/4] Backing up current boot to $BACKUP ..."
+          dd if="$BOOT_DST" of="$BACKUP" bs=4M conv=fsync 2>/dev/null || abort "ERROR: backup write failed."
+          bksz=$(wc -c < "$BACKUP" 2>/dev/null)
+          [ "$bksz" -gt 1000000 ] 2>/dev/null || abort "ERROR: backup looks too small/corrupt ($bksz bytes)."
+          ui_print "    Backup OK ($bksz bytes)."
+
+          cd "$WORK"
+          ui_print "[2/4] Unpacking boot with magiskboot..."
+          ./tools/magiskboot unpack -h "$BACKUP"
+          if [ $? -ne 0 ] || [ ! -f kernel ]; then
+            abort "ERROR: magiskboot unpack failed. Stopping before any write."
+          fi
+
+          ui_print "[3/4] Swapping kernel, repacking (ramdisk/dtb untouched)..."
+          cp Image kernel
+          ./tools/magiskboot repack "$BACKUP" new-boot.img
+          if [ $? -ne 0 ] || [ ! -s new-boot.img ]; then
+            abort "ERROR: magiskboot repack failed or produced an empty image. Stopping before any write."
+          fi
+          newsz=$(wc -c < new-boot.img)
+          origsz=$(wc -c < "$BACKUP")
+          if [ "$newsz" -gt "$origsz" ]; then
+            abort "ERROR: repacked image ($newsz bytes) is larger than boot partition capacity ($origsz bytes). Stopping."
+          fi
+          ui_print "    Repack OK: $newsz bytes (capacity $origsz bytes)."
+
+          ui_print "[4/4] Writing new boot image..."
+          dd if=new-boot.img of="$BOOT_DST" bs=4M conv=fsync || abort "ERROR: write failed partway. Restore with: dd if=$BACKUP of=$BOOT_DST"
+          cp new-boot.img "$BK_DIR/boot_flashed_${TS}.img" 2>/dev/null
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            : > "$BK_DIR/SHA256SUMS_${TS}.txt"
+            for f in "$BACKUP" "$BK_DIR/boot_flashed_${TS}.img" "$WORK/Image"; do
+              sum=$(sha256sum "$f" 2>/dev/null | awk '{print $1}')
+              [ -n "$sum" ] && echo "$sum  $(basename "$f")" >> "$BK_DIR/SHA256SUMS_${TS}.txt"
+            done
+          fi
+
+          rm -rf "$WORK"
+          ui_print " "
+          ui_print "=========================================="
+          ui_print "  Original boot backed up at: $BACKUP"
+          ui_print "  Reboot when ready."
+          ui_print "=========================================="
+          exit 0
+          SH
+          chmod 755 dist/zip/META-INF/com/google/android/update-binary
+          sh -n dist/zip/META-INF/com/google/android/update-binary
+
+          ( cd dist/zip && zip -qr ../SM-A047F-TWRP-KeepRamdisk.zip META-INF tools Image )
+          ( cd dist && sha256sum SM-A047F-TWRP-KeepRamdisk.zip Image > SHA256SUMS.txt && cat SHA256SUMS.txt )
+
+      - name: Upload kernel + TWRP zip artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm-a047f-clean-kernel-susfs
+          path: |
+            dist/SM-A047F-TWRP-KeepRamdisk.zip
+            dist/Image
+            dist/SHA256SUMS.txt
+          retention-days: 7
+
+  fetch_manager:
+    needs: resolve_ksu
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    steps:
+      - name: Fetch KernelSU-Next Manager APK matching resolved tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf apk_out && mkdir -p apk_out
+          TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
+          REPO="${{ inputs.ksu_repo }}"
+          # Forks (e.g. pershoot/KernelSU-Next) often don't publish a normal
+          # GitHub Release for a plain branch ref like dev-susfs - their
+          # manager APK may only come from a separate CI workflow's build
+          # artifacts instead. This call is best-effort (continue-on-error
+          # is set on the job) and may legitimately find nothing for such refs.
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -H "Accept: application/vnd.github+json" \
+            -H "User-Agent: sm-a047f-ci" \
+            ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+            "https://api.github.com/repos/${REPO}/releases/tags/${TAG}" \
+            -o /tmp/ksu_release.json
+          python3 - <<'PY'
+          import json, urllib.request
+          data = json.load(open("/tmp/ksu_release.json", encoding="utf-8"))
+          assets = [a for a in data.get("assets", []) if a.get("name", "").endswith(".apk")]
+          assert assets, "No APK asset found for this tag"
+          preferred = [a for a in assets if "release" in a["name"].lower() and "debug" not in a["name"].lower()]
+          chosen = (preferred or assets)[0]
+          req = urllib.request.Request(chosen["browser_download_url"], headers={"User-Agent": "sm-a047f-ci"})
+          with urllib.request.urlopen(req, timeout=60) as resp, open(f"apk_out/{chosen['name']}", "wb") as out:
+              out.write(resp.read())
+          print("Downloaded:", chosen["name"])
+          PY
+          (cd apk_out && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload Manager APK matching this kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksu-next-manager-matching-tag
+          path: apk_out/*
+          retention-days: 7name: SM-A047F Clean Kernel (Keep SuSFS) + Manager
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Source kernel git URL (4.19.198 a04s)"
+        required: true
+        default: "https://github.com/dinhcuongtran580-creator/android_kernel_a047f_eur.git"
+      kernel_ref:
+        description: "Branch, tag, or commit"
+        required: true
+        default: "sus"
+      ksu_repo:
+        description: "KernelSU-Next repo as owner/name. Default is pershoot/KernelSU-Next (carries CONFIG_KSU_MANUAL_HOOK, avoids KPROBES - needed on Exynos 850 EL3 .text protection). NOTE: this fork's own maintainer has said it is not production-ready - use at your own risk. The upstream KernelSU-Next/KernelSU-Next repo's current Kconfig hard-requires KPROBES, which a04s.config explicitly disables."
+        required: true
+        default: "pershoot/KernelSU-Next"
+      ksu_ref:
+        description: "KernelSU-Next tag/branch/commit ('latest' only works against the official KernelSU-Next/KernelSU-Next repo). For the pershoot fork, dev-susfs is its SuSFS-integrated branch."
+        required: false
+        default: "dev-susfs"
+      susfs_patch_path:
+        description: "Relative path to an optional extra SuSFS patch inside the workspace"
+        required: false
+        default: ""
+      kbuild_user:
+        description: "Build user (avoid dirty local tags)"
+        required: true
+        default: "builder"
+      kbuild_host:
+        description: "Build host (avoid dirty local tags)"
+        required: true
+        default: "ci"
+
+permissions:
+  contents: read
+
+jobs:
+  resolve_ksu:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
+    steps:
+      - name: Resolve KernelSU-Next tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          REF="${{ inputs.ksu_ref }}"
+          REPO="${{ inputs.ksu_repo }}"
+          if [ "$REF" != "latest" ]; then
+            echo "tag_name=$REF" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$REPO" != "KernelSU-Next/KernelSU-Next" ]; then
+            echo "::error::ksu_ref=latest only resolves releases for the official KernelSU-Next/KernelSU-Next repo. For ksu_repo=$REPO, set ksu_ref explicitly to a branch/tag/commit (e.g. dev-susfs)."
+            exit 1
+          fi
+
+          if curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+              "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/latest" \
+              -o /tmp/latest.json 2>/tmp/latest_err.txt; then
+            TAG=$(python3 -c "import json;print(json.load(open('/tmp/latest.json'))['tag_name'])" 2>/dev/null || true)
+          fi
+
+          if [ -z "${TAG:-}" ]; then
+            echo "::warning::releases/latest failed or empty, falling back to /releases list"
+            curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+              "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases?per_page=10" \
+              -o /tmp/list.json
+            TAG=$(python3 -c "
+          import json
+          rels = json.load(open('/tmp/list.json'))
+          for r in rels:
+              if not r.get('prerelease') and not r.get('draft'):
+                  print(r['tag_name']); break
+          ")
+          fi
+
+          [ -n "$TAG" ] || { echo "::error::could not resolve a KernelSU-Next tag"; exit 1; }
+          echo "Resolved tag: $TAG"
+          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+
+  build_kernel:
+    needs: resolve_ksu
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates cpio curl flex \
+            git kmod libelf-dev libncurses5-dev libssl-dev lz4 openssl python3 tar unzip xz-utils zip
+
+      - name: Clone kernel source WITH its own bundled toolchain
+        run: |
+          set -euo pipefail
+          rm -rf kernel_src
+          git clone --branch "${{ inputs.kernel_ref }}" --recurse-submodules --shallow-submodules --depth=1 \
+            "${{ inputs.kernel_repo }}" kernel_src
+          git -C kernel_src status --porcelain
+          test -x kernel_src/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-gcc \
+            || { echo "::error::bundled gcc 4.9 toolchain missing at the expected path"; exit 1; }
+          test -x kernel_src/toolchain/clang/host/linux-x86/clang-r353983c/bin/clang \
+            || { echo "::error::bundled clang-r353983c toolchain missing at the expected path"; exit 1; }
+
+      - name: Survey hand-patched VFS hook points (before any cleanup)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          echo "---- files referencing ksu_hook.h or KernelSU-Next directly ----"
+          grep -rln 'ksu_hook\.h\|KernelSU-Next' --include='*.c' --include='*.h' . 2>/dev/null || echo "(none found)"
+          echo "---- context around each include ----"
+          grep -rn -B3 -A1 'ksu_hook\.h' --include='*.c' . 2>/dev/null || true
+
+      - name: Clean any previous manual KernelSU-Next integration
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          # Remove the old hand-wired integration (a plain clone into
+          # KernelSU-Next/ plus matching lines the kernel maintainer wrote by
+          # hand for one specific old version). Mixing that with the official
+          # setup.sh below would register CONFIG_KSU twice from two different
+          # driver directories - leave exactly one integration path in place.
+          rm -rf KernelSU-Next
+          sed -i '/KernelSU-Next/d' drivers/Kconfig 2>/dev/null || true
+          sed -i '/KernelSU-Next/d' drivers/Makefile 2>/dev/null || true
+          git status --porcelain drivers/Kconfig drivers/Makefile || true
+
+      - name: Integrate KernelSU-Next via its own official setup.sh
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
+          REPO="${{ inputs.ksu_repo }}"
+          # setup.sh hardcodes which repo it clones INSIDE the script itself
+          # (an OWNER/REPO variable near the top), so we must fetch the copy
+          # that lives inside the target fork/branch, not always the
+          # upstream one - otherwise it would silently integrate the wrong
+          # source regardless of ksu_repo.
+          curl -LSs "https://raw.githubusercontent.com/${REPO}/${TAG}/kernel/setup.sh" -o /tmp/ksu_setup.sh
+          grep -q 'OWNER=' /tmp/ksu_setup.sh || { echo "::error::could not fetch kernel/setup.sh from ${REPO}@${TAG} - check ksu_repo/ksu_ref are correct."; exit 1; }
+          echo "---- setup.sh OWNER/REPO it will clone from ----"
+          grep -E '^(OWNER|REPO)=' /tmp/ksu_setup.sh
+          bash /tmp/ksu_setup.sh "$TAG"
+          # setup.sh clones the full repo into KernelSU-Next/ at the tree root,
+          # then creates drivers/kernelsu as a relative symlink into its
+          # kernel/ subdirectory - that symlink, not a root-level "kernelsu"
+          # directory, is what to check for.
+          test -e drivers/kernelsu || { echo "::error::setup.sh did not create drivers/kernelsu. Aborting - nothing further will be built."; exit 1; }
+          grep -q 'kernelsu' drivers/Makefile || { echo "::error::setup.sh did not wire kernelsu/ into drivers/Makefile. Aborting."; exit 1; }
+          grep -q 'kernelsu' drivers/Kconfig || { echo "::error::setup.sh did not wire kernelsu/ into drivers/Kconfig. Aborting."; exit 1; }
+          echo "KernelSU Next ($TAG) integrated via official setup.sh:"
+          git -C KernelSU-Next rev-parse --short HEAD 2>/dev/null || true
+          echo "commit count: $(git -C KernelSU-Next rev-list --count HEAD 2>/dev/null || echo unknown)"
+
+          echo "---- KernelSU-Next Kconfig (this exact tag) ----"
+          cat KernelSU-Next/kernel/Kconfig
+          echo "---- hook-mode related options (grep) ----"
+          grep -B2 -A6 -iE 'hook|kprobe' KernelSU-Next/kernel/Kconfig || true
+
+      - name: Apply optional extra SuSFS patch (sus branch hooks are kept as-is)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          if [ -n "${{ inputs.susfs_patch_path }}" ]; then
+            test -f "../${{ inputs.susfs_patch_path }}" || { echo "::error::patch not found: ${{ inputs.susfs_patch_path }}"; exit 1; }
+            git apply --check "../${{ inputs.susfs_patch_path }}"
+            git apply "../${{ inputs.susfs_patch_path }}"
+            echo "Extra SuSFS patch applied."
+          else
+            echo "No extra patch given - keeping the sus branch's existing SuSFS hooks untouched."
+          fi
+
+      - name: Set up build environment
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          echo "RDIR=$(pwd)" >> "$GITHUB_ENV"
+          echo "ARCH=arm64" >> "$GITHUB_ENV"
+          echo "PLATFORM_VERSION=12" >> "$GITHUB_ENV"
+          echo "ANDROID_MAJOR_VERSION=s" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_USER=${{ inputs.kbuild_user }}" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_HOST=${{ inputs.kbuild_host }}" >> "$GITHUB_ENV"
+          echo "BUILD_CROSS_COMPILE=$(pwd)/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-" >> "$GITHUB_ENV"
+          echo "BUILD_CC=$(pwd)/toolchain/clang/host/linux-x86/clang-r353983c/bin/clang" >> "$GITHUB_ENV"
+
+      - name: Configure (the repo's own 3 config fragments)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          mkdir -p out
+          echo -e "CONFIG_LOCALVERSION_AUTO=n\nCONFIG_LOCALVERSION=\"-${KBUILD_BUILD_USER}\"\n" > arch/arm64/configs/version.config
+          ARGS=(-C "$(pwd)" O="$(pwd)/out" ARCH=arm64 CROSS_COMPILE="$BUILD_CROSS_COMPILE" CC="$BUILD_CC")
+
+          make "${ARGS[@]}" exynos850-a04sxx_defconfig a04s.config version.config
+
+          ./scripts/config --file out/.config \
+            -d SECURITY_SELINUX_DEVELOP -d SECURITY_DEFEX -d PROCA -d FIVE -e KSU
+          if grep -rl 'KSU_SUSFS' --include='Kconfig*' . >/dev/null 2>&1; then
+            ./scripts/config --file out/.config -e KSU_SUSFS
+          else
+            echo "No CONFIG_KSU_SUSFS symbol found in this source tree - leaving SuSFS config untouched."
+          fi
+          # ZRAM is intentionally left exactly as a04s.config set it - not forced either way.
+          make "${ARGS[@]}" olddefconfig
+
+          echo "---- resulting config (key options) ----"
+          grep -E 'CONFIG_KSU=|CONFIG_KSU_SUSFS|SELINUX_DEVELOP|SECURITY_DEFEX|CONFIG_PROCA|CONFIG_FIVE|CONFIG_ZRAM|CONFIG_LOCALVERSION' out/.config || true
+          grep -q '^CONFIG_KSU=y' out/.config
+          ! grep -qE '^CONFIG_(SECURITY_DEFEX|PROCA|FIVE)=y' out/.config
+          grep -q '^# CONFIG_SECURITY_SELINUX_DEVELOP is not set' out/.config
+
+      - name: Build kernel Image
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          ARGS=(-C "$(pwd)" O="$(pwd)/out" ARCH=arm64 CROSS_COMPILE="$BUILD_CROSS_COMPILE" CC="$BUILD_CC")
+
+          set +e
+          make "${ARGS[@]}" -j4 Image >/tmp/build.log 2>&1
+          status=$?
+          set -e
+
+          if [ $status -ne 0 ]; then
+            echo "::warning::-j4 build failed, retrying with -j2"
+            set +e
+            make "${ARGS[@]}" -j2 Image >/tmp/build.log 2>&1
+            status=$?
+            set -e
+          fi
+
+          if [ $status -ne 0 ]; then
+            echo "=== FIRST REAL ERRORS ==="
+            grep -nE "(^|: )error:|Error [0-9]|undefined reference|multiple definition|ld\.lld:|FAILED" /tmp/build.log | head -n 40 || true
+            echo "=== LAST 60 LINES ==="
+            tail -n 60 /tmp/build.log || true
+            exit 1
+          fi
+
+          test -f out/arch/arm64/boot/Image
+
+      - name: Fetch magiskboot (official Magisk release, never dd/od manual unpack)
+        run: |
+          set -euo pipefail
+          mkdir -p tools_out
+          if [ -f kernel_src/tools/magiskboot ]; then
+            echo "Using magiskboot bundled in the kernel repo."
+            cp kernel_src/tools/magiskboot tools_out/magiskboot
+          else
+            echo "Fetching magiskboot from the latest topjohnwu/Magisk release..."
+            curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              "https://api.github.com/repos/topjohnwu/Magisk/releases/latest" -o /tmp/magisk_release.json
+            apk_url=$(python3 -c "
+          import json
+          d = json.load(open('/tmp/magisk_release.json', encoding='utf-8'))
+          a = [x for x in d.get('assets', []) if x.get('name','').endswith('.apk')]
+          assert a, 'no apk asset in latest Magisk release'
+          print(a[0]['browser_download_url'])
+          ")
+            curl -fsSL --retry 3 --retry-delay 2 "$apk_url" -o /tmp/Magisk.apk
+            unzip -p /tmp/Magisk.apk lib/arm64-v8a/libmagiskboot.so > tools_out/magiskboot
+          fi
+          chmod 755 tools_out/magiskboot
+          test -s tools_out/magiskboot
+
+      - name: Package TWRP flashable zip (keeps stock ramdisk via magiskboot)
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist/zip/META-INF/com/google/android dist/zip/tools
+          cp kernel_src/out/arch/arm64/boot/Image dist/Image
+          cp kernel_src/out/arch/arm64/boot/Image dist/zip/Image
+          cp tools_out/magiskboot dist/zip/tools/magiskboot
+
+          cat > dist/zip/META-INF/com/google/android/updater-script <<'EOF'
+          #
+          EOF
+
+          cat > dist/zip/META-INF/com/google/android/update-binary <<'SH'
+          #!/sbin/sh
+          OUTFD=$2
+          ZIP=$3
+          ui_print() { echo -e "ui_print $1\nui_print " > /proc/self/fd/$OUTFD; }
+          abort() { ui_print "$1"; ui_print "ABORTED. Nothing was written to the boot partition."; exit 1; }
+
+          BOOT_DST="/dev/block/by-name/boot"
+          WORK=/tmp/a047f_kernel_swap
+          BK_DIR=/sdcard/SM-A047F-Kernel-Backup
+          TS=$(date +%Y%m%d_%H%M%S 2>/dev/null || echo now)
+          BACKUP="$BK_DIR/boot_backup_${TS}.img"
+
+          ui_print "=========================================="
+          ui_print "  SM-A047F kernel swap (magiskboot, stock ramdisk kept)"
+          ui_print "=========================================="
+
+          [ -e "$BOOT_DST" ] || abort "ERROR: $BOOT_DST not found."
+          rm -rf "$WORK"; mkdir -p "$WORK" "$BK_DIR"
+
+          unzip -o "$ZIP" tools/magiskboot Image -d "$WORK" >/dev/null 2>&1
+          MAGISKBOOT="$WORK/tools/magiskboot"
+          [ -x "$MAGISKBOOT" ] || chmod 755 "$MAGISKBOOT" 2>/dev/null
+          [ -x "$MAGISKBOOT" ] || abort "ERROR: magiskboot missing or not executable inside this zip."
+          [ -f "$WORK/Image" ] || abort "ERROR: Image missing inside this zip."
+
+          ui_print "[1/4] Backing up current boot to $BACKUP ..."
+          dd if="$BOOT_DST" of="$BACKUP" bs=4M conv=fsync 2>/dev/null || abort "ERROR: backup write failed."
+          bksz=$(wc -c < "$BACKUP" 2>/dev/null)
+          [ "$bksz" -gt 1000000 ] 2>/dev/null || abort "ERROR: backup looks too small/corrupt ($bksz bytes)."
+          ui_print "    Backup OK ($bksz bytes)."
+
+          cd "$WORK"
+          ui_print "[2/4] Unpacking boot with magiskboot..."
+          ./tools/magiskboot unpack -h "$BACKUP"
+          if [ $? -ne 0 ] || [ ! -f kernel ]; then
+            abort "ERROR: magiskboot unpack failed. Stopping before any write."
+          fi
+
+          ui_print "[3/4] Swapping kernel, repacking (ramdisk/dtb untouched)..."
+          cp Image kernel
+          ./tools/magiskboot repack "$BACKUP" new-boot.img
+          if [ $? -ne 0 ] || [ ! -s new-boot.img ]; then
+            abort "ERROR: magiskboot repack failed or produced an empty image. Stopping before any write."
+          fi
+          newsz=$(wc -c < new-boot.img)
+          origsz=$(wc -c < "$BACKUP")
+          if [ "$newsz" -gt "$origsz" ]; then
+            abort "ERROR: repacked image ($newsz bytes) is larger than boot partition capacity ($origsz bytes). Stopping."
+          fi
+          ui_print "    Repack OK: $newsz bytes (capacity $origsz bytes)."
+
+          ui_print "[4/4] Writing new boot image..."
+          dd if=new-boot.img of="$BOOT_DST" bs=4M conv=fsync || abort "ERROR: write failed partway. Restore with: dd if=$BACKUP of=$BOOT_DST"
+          cp new-boot.img "$BK_DIR/boot_flashed_${TS}.img" 2>/dev/null
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            : > "$BK_DIR/SHA256SUMS_${TS}.txt"
+            for f in "$BACKUP" "$BK_DIR/boot_flashed_${TS}.img" "$WORK/Image"; do
+              sum=$(sha256sum "$f" 2>/dev/null | awk '{print $1}')
+              [ -n "$sum" ] && echo "$sum  $(basename "$f")" >> "$BK_DIR/SHA256SUMS_${TS}.txt"
+            done
+          fi
+
+          rm -rf "$WORK"
+          ui_print " "
+          ui_print "=========================================="
+          ui_print "  Original boot backed up at: $BACKUP"
+          ui_print "  Reboot when ready."
+          ui_print "=========================================="
+          exit 0
+          SH
+          chmod 755 dist/zip/META-INF/com/google/android/update-binary
+          sh -n dist/zip/META-INF/com/google/android/update-binary
+
+          ( cd dist/zip && zip -qr ../SM-A047F-TWRP-KeepRamdisk.zip META-INF tools Image )
+          ( cd dist && sha256sum SM-A047F-TWRP-KeepRamdisk.zip Image > SHA256SUMS.txt && cat SHA256SUMS.txt )
+
+      - name: Upload kernel + TWRP zip artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm-a047f-clean-kernel-susfs
+          path: |
+            dist/SM-A047F-TWRP-KeepRamdisk.zip
+            dist/Image
+            dist/SHA256SUMS.txt
+          retention-days: 7
+
+  fetch_manager:
+    needs: resolve_ksu
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    steps:
+      - name: Fetch KernelSU-Next Manager APK matching resolved tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf apk_out && mkdir -p apk_out
+          TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
+          REPO="${{ inputs.ksu_repo }}"
+          # Forks (e.g. pershoot/KernelSU-Next) often don't publish a normal
+          # GitHub Release for a plain branch ref like dev-susfs - their
+          # manager APK may only come from a separate CI workflow's build
+          # artifacts instead. This call is best-effort (continue-on-error
+          # is set on the job) and may legitimately find nothing for such refs.
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -H "Accept: application/vnd.github+json" \
+            -H "User-Agent: sm-a047f-ci" \
+            ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+            "https://api.github.com/repos/${REPO}/releases/tags/${TAG}" \
+            -o /tmp/ksu_release.json
+          python3 - <<'PY'
+          import json, urllib.request
+          data = json.load(open("/tmp/ksu_release.json", encoding="utf-8"))
+          assets = [a for a in data.get("assets", []) if a.get("name", "").endswith(".apk")]
+          assert assets, "No APK asset found for this tag"
+          preferred = [a for a in assets if "release" in a["name"].lower() and "debug" not in a["name"].lower()]
+          chosen = (preferred or assets)[0]
+          req = urllib.request.Request(chosen["browser_download_url"], headers={"User-Agent": "sm-a047f-ci"})
+          with urllib.request.urlopen(req, timeout=60) as resp, open(f"apk_out/{chosen['name']}", "wb") as out:
+              out.write(resp.read())
+          print("Downloaded:", chosen["name"])
+          PY
+          (cd apk_out && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload Manager APK matching this kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksu-next-manager-matching-tag
+          path: apk_out/*
+          retention-days: 7name: SM-A047F Clean Kernel (Keep SuSFS) + Manager
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Source kernel git URL (4.19.198 a04s)"
+        required: true
+        default: "https://github.com/dinhcuongtran580-creator/android_kernel_a047f_eur.git"
+      kernel_ref:
+        description: "Branch, tag, or commit"
+        required: true
+        default: "sus"
+      ksu_repo:
+        description: "KernelSU-Next repo as owner/name. Default is pershoot/KernelSU-Next (carries CONFIG_KSU_MANUAL_HOOK, avoids KPROBES - needed on Exynos 850 EL3 .text protection). NOTE: this fork's own maintainer has said it is not production-ready - use at your own risk. The upstream KernelSU-Next/KernelSU-Next repo's current Kconfig hard-requires KPROBES, which a04s.config explicitly disables."
+        required: true
+        default: "pershoot/KernelSU-Next"
+      ksu_ref:
+        description: "KernelSU-Next tag/branch/commit ('latest' only works against the official KernelSU-Next/KernelSU-Next repo). For the pershoot fork, dev-susfs is its SuSFS-integrated branch."
+        required: false
+        default: "dev-susfs"
+      susfs_patch_path:
+        description: "Relative path to an optional extra SuSFS patch inside the workspace"
+        required: false
+        default: ""
+      kbuild_user:
+        description: "Build user (avoid dirty local tags)"
+        required: true
+        default: "builder"
+      kbuild_host:
+        description: "Build host (avoid dirty local tags)"
+        required: true
+        default: "ci"
+
+permissions:
+  contents: read
+
+jobs:
+  resolve_ksu:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
+    steps:
+      - name: Resolve KernelSU-Next tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          REF="${{ inputs.ksu_ref }}"
+          REPO="${{ inputs.ksu_repo }}"
+          if [ "$REF" != "latest" ]; then
+            echo "tag_name=$REF" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$REPO" != "KernelSU-Next/KernelSU-Next" ]; then
+            echo "::error::ksu_ref=latest only resolves releases for the official KernelSU-Next/KernelSU-Next repo. For ksu_repo=$REPO, set ksu_ref explicitly to a branch/tag/commit (e.g. dev-susfs)."
+            exit 1
+          fi
+
+          if curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+              "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/latest" \
+              -o /tmp/latest.json 2>/tmp/latest_err.txt; then
+            TAG=$(python3 -c "import json;print(json.load(open('/tmp/latest.json'))['tag_name'])" 2>/dev/null || true)
+          fi
+
+          if [ -z "${TAG:-}" ]; then
+            echo "::warning::releases/latest failed or empty, falling back to /releases list"
+            curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+              "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases?per_page=10" \
+              -o /tmp/list.json
+            TAG=$(python3 -c "
+          import json
+          rels = json.load(open('/tmp/list.json'))
+          for r in rels:
+              if not r.get('prerelease') and not r.get('draft'):
+                  print(r['tag_name']); break
+          ")
+          fi
+
+          [ -n "$TAG" ] || { echo "::error::could not resolve a KernelSU-Next tag"; exit 1; }
+          echo "Resolved tag: $TAG"
+          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+
+  build_kernel:
+    needs: resolve_ksu
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates cpio curl flex \
+            git kmod libelf-dev libncurses5-dev libssl-dev lz4 openssl python3 tar unzip xz-utils zip
+
+      - name: Clone kernel source WITH its own bundled toolchain
+        run: |
+          set -euo pipefail
+          rm -rf kernel_src
+          git clone --branch "${{ inputs.kernel_ref }}" --recurse-submodules --shallow-submodules --depth=1 \
+            "${{ inputs.kernel_repo }}" kernel_src
+          git -C kernel_src status --porcelain
+          test -x kernel_src/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-gcc \
+            || { echo "::error::bundled gcc 4.9 toolchain missing at the expected path"; exit 1; }
+          test -x kernel_src/toolchain/clang/host/linux-x86/clang-r353983c/bin/clang \
+            || { echo "::error::bundled clang-r353983c toolchain missing at the expected path"; exit 1; }
+
+      - name: Survey hand-patched VFS hook points (before any cleanup)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          echo "---- files referencing ksu_hook.h or KernelSU-Next directly ----"
+          grep -rln 'ksu_hook\.h\|KernelSU-Next' --include='*.c' --include='*.h' . 2>/dev/null || echo "(none found)"
+          echo "---- context around each include ----"
+          grep -rn -B3 -A1 'ksu_hook\.h' --include='*.c' . 2>/dev/null || true
+
+      - name: Clean any previous manual KernelSU-Next integration
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          # Remove the old hand-wired integration (a plain clone into
+          # KernelSU-Next/ plus matching lines the kernel maintainer wrote by
+          # hand for one specific old version). Mixing that with the official
+          # setup.sh below would register CONFIG_KSU twice from two different
+          # driver directories - leave exactly one integration path in place.
+          rm -rf KernelSU-Next
+          sed -i '/KernelSU-Next/d' drivers/Kconfig 2>/dev/null || true
+          sed -i '/KernelSU-Next/d' drivers/Makefile 2>/dev/null || true
+          git status --porcelain drivers/Kconfig drivers/Makefile || true
+
+      - name: Integrate KernelSU-Next via its own official setup.sh
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
+          REPO="${{ inputs.ksu_repo }}"
+          # setup.sh hardcodes which repo it clones INSIDE the script itself
+          # (an OWNER/REPO variable near the top), so we must fetch the copy
+          # that lives inside the target fork/branch, not always the
+          # upstream one - otherwise it would silently integrate the wrong
+          # source regardless of ksu_repo.
+          curl -LSs "https://raw.githubusercontent.com/${REPO}/${TAG}/kernel/setup.sh" -o /tmp/ksu_setup.sh
+          grep -q 'OWNER=' /tmp/ksu_setup.sh || { echo "::error::could not fetch kernel/setup.sh from ${REPO}@${TAG} - check ksu_repo/ksu_ref are correct."; exit 1; }
+          echo "---- setup.sh OWNER/REPO it will clone from ----"
+          grep -E '^(OWNER|REPO)=' /tmp/ksu_setup.sh
+          bash /tmp/ksu_setup.sh "$TAG"
+          # setup.sh clones the full repo into KernelSU-Next/ at the tree root,
+          # then creates drivers/kernelsu as a relative symlink into its
+          # kernel/ subdirectory - that symlink, not a root-level "kernelsu"
+          # directory, is what to check for.
+          test -e drivers/kernelsu || { echo "::error::setup.sh did not create drivers/kernelsu. Aborting - nothing further will be built."; exit 1; }
+          grep -q 'kernelsu' drivers/Makefile || { echo "::error::setup.sh did not wire kernelsu/ into drivers/Makefile. Aborting."; exit 1; }
+          grep -q 'kernelsu' drivers/Kconfig || { echo "::error::setup.sh did not wire kernelsu/ into drivers/Kconfig. Aborting."; exit 1; }
+          echo "KernelSU Next ($TAG) integrated via official setup.sh:"
+          git -C KernelSU-Next rev-parse --short HEAD 2>/dev/null || true
+          echo "commit count: $(git -C KernelSU-Next rev-list --count HEAD 2>/dev/null || echo unknown)"
+
+          echo "---- KernelSU-Next Kconfig (this exact tag) ----"
+          cat KernelSU-Next/kernel/Kconfig
+          echo "---- hook-mode related options (grep) ----"
+          grep -B2 -A6 -iE 'hook|kprobe' KernelSU-Next/kernel/Kconfig || true
+
+      - name: Apply optional extra SuSFS patch (sus branch hooks are kept as-is)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          if [ -n "${{ inputs.susfs_patch_path }}" ]; then
+            test -f "../${{ inputs.susfs_patch_path }}" || { echo "::error::patch not found: ${{ inputs.susfs_patch_path }}"; exit 1; }
+            git apply --check "../${{ inputs.susfs_patch_path }}"
+            git apply "../${{ inputs.susfs_patch_path }}"
+            echo "Extra SuSFS patch applied."
+          else
+            echo "No extra patch given - keeping the sus branch's existing SuSFS hooks untouched."
+          fi
+
+      - name: Set up build environment
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          echo "RDIR=$(pwd)" >> "$GITHUB_ENV"
+          echo "ARCH=arm64" >> "$GITHUB_ENV"
+          echo "PLATFORM_VERSION=12" >> "$GITHUB_ENV"
+          echo "ANDROID_MAJOR_VERSION=s" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_USER=${{ inputs.kbuild_user }}" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_HOST=${{ inputs.kbuild_host }}" >> "$GITHUB_ENV"
+          echo "BUILD_CROSS_COMPILE=$(pwd)/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-" >> "$GITHUB_ENV"
+          echo "BUILD_CC=$(pwd)/toolchain/clang/host/linux-x86/clang-r353983c/bin/clang" >> "$GITHUB_ENV"
+
+      - name: Configure (the repo's own 3 config fragments)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          mkdir -p out
+          echo -e "CONFIG_LOCALVERSION_AUTO=n\nCONFIG_LOCALVERSION=\"-${KBUILD_BUILD_USER}\"\n" > arch/arm64/configs/version.config
+          ARGS=(-C "$(pwd)" O="$(pwd)/out" ARCH=arm64 CROSS_COMPILE="$BUILD_CROSS_COMPILE" CC="$BUILD_CC")
+
+          make "${ARGS[@]}" exynos850-a04sxx_defconfig a04s.config version.config
+
+          ./scripts/config --file out/.config \
+            -d SECURITY_SELINUX_DEVELOP -d SECURITY_DEFEX -d PROCA -d FIVE -e KSU
+          if grep -rl 'KSU_SUSFS' --include='Kconfig*' . >/dev/null 2>&1; then
+            ./scripts/config --file out/.config -e KSU_SUSFS
+          else
+            echo "No CONFIG_KSU_SUSFS symbol found in this source tree - leaving SuSFS config untouched."
+          fi
+          # ZRAM is intentionally left exactly as a04s.config set it - not forced either way.
+          make "${ARGS[@]}" olddefconfig
+
+          echo "---- resulting config (key options) ----"
+          grep -E 'CONFIG_KSU=|CONFIG_KSU_SUSFS|SELINUX_DEVELOP|SECURITY_DEFEX|CONFIG_PROCA|CONFIG_FIVE|CONFIG_ZRAM|CONFIG_LOCALVERSION' out/.config || true
+          grep -q '^CONFIG_KSU=y' out/.config
+          ! grep -qE '^CONFIG_(SECURITY_DEFEX|PROCA|FIVE)=y' out/.config
+          grep -q '^# CONFIG_SECURITY_SELINUX_DEVELOP is not set' out/.config
+
+      - name: Build kernel Image
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          ARGS=(-C "$(pwd)" O="$(pwd)/out" ARCH=arm64 CROSS_COMPILE="$BUILD_CROSS_COMPILE" CC="$BUILD_CC")
+
+          set +e
+          make "${ARGS[@]}" -j4 Image >/tmp/build.log 2>&1
+          status=$?
+          set -e
+
+          if [ $status -ne 0 ]; then
+            echo "::warning::-j4 build failed, retrying with -j2"
+            set +e
+            make "${ARGS[@]}" -j2 Image >/tmp/build.log 2>&1
+            status=$?
+            set -e
+          fi
+
+          if [ $status -ne 0 ]; then
+            echo "=== FIRST REAL ERRORS ==="
+            grep -nE "(^|: )error:|Error [0-9]|undefined reference|multiple definition|ld\.lld:|FAILED" /tmp/build.log | head -n 40 || true
+            echo "=== LAST 60 LINES ==="
+            tail -n 60 /tmp/build.log || true
+            exit 1
+          fi
+
+          test -f out/arch/arm64/boot/Image
+
+      - name: Fetch magiskboot (official Magisk release, never dd/od manual unpack)
+        run: |
+          set -euo pipefail
+          mkdir -p tools_out
+          if [ -f kernel_src/tools/magiskboot ]; then
+            echo "Using magiskboot bundled in the kernel repo."
+            cp kernel_src/tools/magiskboot tools_out/magiskboot
+          else
+            echo "Fetching magiskboot from the latest topjohnwu/Magisk release..."
+            curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              "https://api.github.com/repos/topjohnwu/Magisk/releases/latest" -o /tmp/magisk_release.json
+            apk_url=$(python3 -c "
+          import json
+          d = json.load(open('/tmp/magisk_release.json', encoding='utf-8'))
+          a = [x for x in d.get('assets', []) if x.get('name','').endswith('.apk')]
+          assert a, 'no apk asset in latest Magisk release'
+          print(a[0]['browser_download_url'])
+          ")
+            curl -fsSL --retry 3 --retry-delay 2 "$apk_url" -o /tmp/Magisk.apk
+            unzip -p /tmp/Magisk.apk lib/arm64-v8a/libmagiskboot.so > tools_out/magiskboot
+          fi
+          chmod 755 tools_out/magiskboot
+          test -s tools_out/magiskboot
+
+      - name: Package TWRP flashable zip (keeps stock ramdisk via magiskboot)
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist/zip/META-INF/com/google/android dist/zip/tools
+          cp kernel_src/out/arch/arm64/boot/Image dist/Image
+          cp kernel_src/out/arch/arm64/boot/Image dist/zip/Image
+          cp tools_out/magiskboot dist/zip/tools/magiskboot
+
+          cat > dist/zip/META-INF/com/google/android/updater-script <<'EOF'
+          #
+          EOF
+
+          cat > dist/zip/META-INF/com/google/android/update-binary <<'SH'
+          #!/sbin/sh
+          OUTFD=$2
+          ZIP=$3
+          ui_print() { echo -e "ui_print $1\nui_print " > /proc/self/fd/$OUTFD; }
+          abort() { ui_print "$1"; ui_print "ABORTED. Nothing was written to the boot partition."; exit 1; }
+
+          BOOT_DST="/dev/block/by-name/boot"
+          WORK=/tmp/a047f_kernel_swap
+          BK_DIR=/sdcard/SM-A047F-Kernel-Backup
+          TS=$(date +%Y%m%d_%H%M%S 2>/dev/null || echo now)
+          BACKUP="$BK_DIR/boot_backup_${TS}.img"
+
+          ui_print "=========================================="
+          ui_print "  SM-A047F kernel swap (magiskboot, stock ramdisk kept)"
+          ui_print "=========================================="
+
+          [ -e "$BOOT_DST" ] || abort "ERROR: $BOOT_DST not found."
+          rm -rf "$WORK"; mkdir -p "$WORK" "$BK_DIR"
+
+          unzip -o "$ZIP" tools/magiskboot Image -d "$WORK" >/dev/null 2>&1
+          MAGISKBOOT="$WORK/tools/magiskboot"
+          [ -x "$MAGISKBOOT" ] || chmod 755 "$MAGISKBOOT" 2>/dev/null
+          [ -x "$MAGISKBOOT" ] || abort "ERROR: magiskboot missing or not executable inside this zip."
+          [ -f "$WORK/Image" ] || abort "ERROR: Image missing inside this zip."
+
+          ui_print "[1/4] Backing up current boot to $BACKUP ..."
+          dd if="$BOOT_DST" of="$BACKUP" bs=4M conv=fsync 2>/dev/null || abort "ERROR: backup write failed."
+          bksz=$(wc -c < "$BACKUP" 2>/dev/null)
+          [ "$bksz" -gt 1000000 ] 2>/dev/null || abort "ERROR: backup looks too small/corrupt ($bksz bytes)."
+          ui_print "    Backup OK ($bksz bytes)."
+
+          cd "$WORK"
+          ui_print "[2/4] Unpacking boot with magiskboot..."
+          ./tools/magiskboot unpack -h "$BACKUP"
+          if [ $? -ne 0 ] || [ ! -f kernel ]; then
+            abort "ERROR: magiskboot unpack failed. Stopping before any write."
+          fi
+
+          ui_print "[3/4] Swapping kernel, repacking (ramdisk/dtb untouched)..."
+          cp Image kernel
+          ./tools/magiskboot repack "$BACKUP" new-boot.img
+          if [ $? -ne 0 ] || [ ! -s new-boot.img ]; then
+            abort "ERROR: magiskboot repack failed or produced an empty image. Stopping before any write."
+          fi
+          newsz=$(wc -c < new-boot.img)
+          origsz=$(wc -c < "$BACKUP")
+          if [ "$newsz" -gt "$origsz" ]; then
+            abort "ERROR: repacked image ($newsz bytes) is larger than boot partition capacity ($origsz bytes). Stopping."
+          fi
+          ui_print "    Repack OK: $newsz bytes (capacity $origsz bytes)."
+
+          ui_print "[4/4] Writing new boot image..."
+          dd if=new-boot.img of="$BOOT_DST" bs=4M conv=fsync || abort "ERROR: write failed partway. Restore with: dd if=$BACKUP of=$BOOT_DST"
+          cp new-boot.img "$BK_DIR/boot_flashed_${TS}.img" 2>/dev/null
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            : > "$BK_DIR/SHA256SUMS_${TS}.txt"
+            for f in "$BACKUP" "$BK_DIR/boot_flashed_${TS}.img" "$WORK/Image"; do
+              sum=$(sha256sum "$f" 2>/dev/null | awk '{print $1}')
+              [ -n "$sum" ] && echo "$sum  $(basename "$f")" >> "$BK_DIR/SHA256SUMS_${TS}.txt"
+            done
+          fi
+
+          rm -rf "$WORK"
+          ui_print " "
+          ui_print "=========================================="
+          ui_print "  Original boot backed up at: $BACKUP"
+          ui_print "  Reboot when ready."
+          ui_print "=========================================="
+          exit 0
+          SH
+          chmod 755 dist/zip/META-INF/com/google/android/update-binary
+          sh -n dist/zip/META-INF/com/google/android/update-binary
+
+          ( cd dist/zip && zip -qr ../SM-A047F-TWRP-KeepRamdisk.zip META-INF tools Image )
+          ( cd dist && sha256sum SM-A047F-TWRP-KeepRamdisk.zip Image > SHA256SUMS.txt && cat SHA256SUMS.txt )
+
+      - name: Upload kernel + TWRP zip artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm-a047f-clean-kernel-susfs
+          path: |
+            dist/SM-A047F-TWRP-KeepRamdisk.zip
+            dist/Image
+            dist/SHA256SUMS.txt
+          retention-days: 7
+
+  fetch_manager:
+    needs: resolve_ksu
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    steps:
+      - name: Fetch KernelSU-Next Manager APK matching resolved tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf apk_out && mkdir -p apk_out
+          TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
+          REPO="${{ inputs.ksu_repo }}"
+          # Forks (e.g. pershoot/KernelSU-Next) often don't publish a normal
+          # GitHub Release for a plain branch ref like dev-susfs - their
+          # manager APK may only come from a separate CI workflow's build
+          # artifacts instead. This call is best-effort (continue-on-error
+          # is set on the job) and may legitimately find nothing for such refs.
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -H "Accept: application/vnd.github+json" \
+            -H "User-Agent: sm-a047f-ci" \
+            ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+            "https://api.github.com/repos/${REPO}/releases/tags/${TAG}" \
+            -o /tmp/ksu_release.json
+          python3 - <<'PY'
+          import json, urllib.request
+          data = json.load(open("/tmp/ksu_release.json", encoding="utf-8"))
+          assets = [a for a in data.get("assets", []) if a.get("name", "").endswith(".apk")]
+          assert assets, "No APK asset found for this tag"
+          preferred = [a for a in assets if "release" in a["name"].lower() and "debug" not in a["name"].lower()]
+          chosen = (preferred or assets)[0]
+          req = urllib.request.Request(chosen["browser_download_url"], headers={"User-Agent": "sm-a047f-ci"})
+          with urllib.request.urlopen(req, timeout=60) as resp, open(f"apk_out/{chosen['name']}", "wb") as out:
+              out.write(resp.read())
+          print("Downloaded:", chosen["name"])
+          PY
+          (cd apk_out && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload Manager APK matching this kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksu-next-manager-matching-tag
+          path: apk_out/*
+          retention-days: 7name: SM-A047F Clean Kernel (Keep SuSFS) + Manager
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Source kernel git URL (4.19.198 a04s)"
+        required: true
+        default: "https://github.com/dinhcuongtran580-creator/android_kernel_a047f_eur.git"
+      kernel_ref:
+        description: "Branch, tag, or commit"
+        required: true
+        default: "sus"
+      ksu_repo:
+        description: "KernelSU-Next repo as owner/name. Default is pershoot/KernelSU-Next (carries CONFIG_KSU_MANUAL_HOOK, avoids KPROBES - needed on Exynos 850 EL3 .text protection). NOTE: this fork's own maintainer has said it is not production-ready - use at your own risk. The upstream KernelSU-Next/KernelSU-Next repo's current Kconfig hard-requires KPROBES, which a04s.config explicitly disables."
+        required: true
+        default: "pershoot/KernelSU-Next"
+      ksu_ref:
+        description: "KernelSU-Next tag/branch/commit ('latest' only works against the official KernelSU-Next/KernelSU-Next repo). For the pershoot fork, dev-susfs is its SuSFS-integrated branch."
+        required: false
+        default: "dev-susfs"
+      susfs_patch_path:
+        description: "Relative path to an optional extra SuSFS patch inside the workspace"
+        required: false
+        default: ""
+      kbuild_user:
+        description: "Build user (avoid dirty local tags)"
+        required: true
+        default: "builder"
+      kbuild_host:
+        description: "Build host (avoid dirty local tags)"
+        required: true
+        default: "ci"
+
+permissions:
+  contents: read
+
+jobs:
+  resolve_ksu:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
+    steps:
+      - name: Resolve KernelSU-Next tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          REF="${{ inputs.ksu_ref }}"
+          REPO="${{ inputs.ksu_repo }}"
+          if [ "$REF" != "latest" ]; then
+            echo "tag_name=$REF" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$REPO" != "KernelSU-Next/KernelSU-Next" ]; then
+            echo "::error::ksu_ref=latest only resolves releases for the official KernelSU-Next/KernelSU-Next repo. For ksu_repo=$REPO, set ksu_ref explicitly to a branch/tag/commit (e.g. dev-susfs)."
+            exit 1
+          fi
+
+          if curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+              "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/latest" \
+              -o /tmp/latest.json 2>/tmp/latest_err.txt; then
+            TAG=$(python3 -c "import json;print(json.load(open('/tmp/latest.json'))['tag_name'])" 2>/dev/null || true)
+          fi
+
+          if [ -z "${TAG:-}" ]; then
+            echo "::warning::releases/latest failed or empty, falling back to /releases list"
+            curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+              "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases?per_page=10" \
+              -o /tmp/list.json
+            TAG=$(python3 -c "
+          import json
+          rels = json.load(open('/tmp/list.json'))
+          for r in rels:
+              if not r.get('prerelease') and not r.get('draft'):
+                  print(r['tag_name']); break
+          ")
+          fi
+
+          [ -n "$TAG" ] || { echo "::error::could not resolve a KernelSU-Next tag"; exit 1; }
+          echo "Resolved tag: $TAG"
+          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+
+  build_kernel:
+    needs: resolve_ksu
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates cpio curl flex \
+            git kmod libelf-dev libncurses5-dev libssl-dev lz4 openssl python3 tar unzip xz-utils zip
+
+      - name: Clone kernel source WITH its own bundled toolchain
+        run: |
+          set -euo pipefail
+          rm -rf kernel_src
+          git clone --branch "${{ inputs.kernel_ref }}" --recurse-submodules --shallow-submodules --depth=1 \
+            "${{ inputs.kernel_repo }}" kernel_src
+          git -C kernel_src status --porcelain
+          test -x kernel_src/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-gcc \
+            || { echo "::error::bundled gcc 4.9 toolchain missing at the expected path"; exit 1; }
+          test -x kernel_src/toolchain/clang/host/linux-x86/clang-r353983c/bin/clang \
+            || { echo "::error::bundled clang-r353983c toolchain missing at the expected path"; exit 1; }
+
+      - name: Survey hand-patched VFS hook points (before any cleanup)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          echo "---- files referencing ksu_hook.h or KernelSU-Next directly ----"
+          grep -rln 'ksu_hook\.h\|KernelSU-Next' --include='*.c' --include='*.h' . 2>/dev/null || echo "(none found)"
+          echo "---- context around each include ----"
+          grep -rn -B3 -A1 'ksu_hook\.h' --include='*.c' . 2>/dev/null || true
+
+      - name: Clean any previous manual KernelSU-Next integration
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          # Remove the old hand-wired integration (a plain clone into
+          # KernelSU-Next/ plus matching lines the kernel maintainer wrote by
+          # hand for one specific old version). Mixing that with the official
+          # setup.sh below would register CONFIG_KSU twice from two different
+          # driver directories - leave exactly one integration path in place.
+          rm -rf KernelSU-Next
+          sed -i '/KernelSU-Next/d' drivers/Kconfig 2>/dev/null || true
+          sed -i '/KernelSU-Next/d' drivers/Makefile 2>/dev/null || true
+          git status --porcelain drivers/Kconfig drivers/Makefile || true
+
+      - name: Integrate KernelSU-Next via its own official setup.sh
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
+          REPO="${{ inputs.ksu_repo }}"
+          # setup.sh hardcodes which repo it clones INSIDE the script itself
+          # (an OWNER/REPO variable near the top), so we must fetch the copy
+          # that lives inside the target fork/branch, not always the
+          # upstream one - otherwise it would silently integrate the wrong
+          # source regardless of ksu_repo.
+          curl -LSs "https://raw.githubusercontent.com/${REPO}/${TAG}/kernel/setup.sh" -o /tmp/ksu_setup.sh
+          grep -q 'OWNER=' /tmp/ksu_setup.sh || { echo "::error::could not fetch kernel/setup.sh from ${REPO}@${TAG} - check ksu_repo/ksu_ref are correct."; exit 1; }
+          echo "---- setup.sh OWNER/REPO it will clone from ----"
+          grep -E '^(OWNER|REPO)=' /tmp/ksu_setup.sh
+          bash /tmp/ksu_setup.sh "$TAG"
+          # setup.sh clones the full repo into KernelSU-Next/ at the tree root,
+          # then creates drivers/kernelsu as a relative symlink into its
+          # kernel/ subdirectory - that symlink, not a root-level "kernelsu"
+          # directory, is what to check for.
+          test -e drivers/kernelsu || { echo "::error::setup.sh did not create drivers/kernelsu. Aborting - nothing further will be built."; exit 1; }
+          grep -q 'kernelsu' drivers/Makefile || { echo "::error::setup.sh did not wire kernelsu/ into drivers/Makefile. Aborting."; exit 1; }
+          grep -q 'kernelsu' drivers/Kconfig || { echo "::error::setup.sh did not wire kernelsu/ into drivers/Kconfig. Aborting."; exit 1; }
+          echo "KernelSU Next ($TAG) integrated via official setup.sh:"
+          git -C KernelSU-Next rev-parse --short HEAD 2>/dev/null || true
+          echo "commit count: $(git -C KernelSU-Next rev-list --count HEAD 2>/dev/null || echo unknown)"
+
+          echo "---- KernelSU-Next Kconfig (this exact tag) ----"
+          cat KernelSU-Next/kernel/Kconfig
+          echo "---- hook-mode related options (grep) ----"
+          grep -B2 -A6 -iE 'hook|kprobe' KernelSU-Next/kernel/Kconfig || true
+
+      - name: Apply optional extra SuSFS patch (sus branch hooks are kept as-is)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          if [ -n "${{ inputs.susfs_patch_path }}" ]; then
+            test -f "../${{ inputs.susfs_patch_path }}" || { echo "::error::patch not found: ${{ inputs.susfs_patch_path }}"; exit 1; }
+            git apply --check "../${{ inputs.susfs_patch_path }}"
+            git apply "../${{ inputs.susfs_patch_path }}"
+            echo "Extra SuSFS patch applied."
+          else
+            echo "No extra patch given - keeping the sus branch's existing SuSFS hooks untouched."
+          fi
+
+      - name: Set up build environment
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          echo "RDIR=$(pwd)" >> "$GITHUB_ENV"
+          echo "ARCH=arm64" >> "$GITHUB_ENV"
+          echo "PLATFORM_VERSION=12" >> "$GITHUB_ENV"
+          echo "ANDROID_MAJOR_VERSION=s" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_USER=${{ inputs.kbuild_user }}" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_HOST=${{ inputs.kbuild_host }}" >> "$GITHUB_ENV"
+          echo "BUILD_CROSS_COMPILE=$(pwd)/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-" >> "$GITHUB_ENV"
+          echo "BUILD_CC=$(pwd)/toolchain/clang/host/linux-x86/clang-r353983c/bin/clang" >> "$GITHUB_ENV"
+
+      - name: Configure (the repo's own 3 config fragments)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          mkdir -p out
+          echo -e "CONFIG_LOCALVERSION_AUTO=n\nCONFIG_LOCALVERSION=\"-${KBUILD_BUILD_USER}\"\n" > arch/arm64/configs/version.config
+          ARGS=(-C "$(pwd)" O="$(pwd)/out" ARCH=arm64 CROSS_COMPILE="$BUILD_CROSS_COMPILE" CC="$BUILD_CC")
+
+          make "${ARGS[@]}" exynos850-a04sxx_defconfig a04s.config version.config
+
+          ./scripts/config --file out/.config \
+            -d SECURITY_SELINUX_DEVELOP -d SECURITY_DEFEX -d PROCA -d FIVE -e KSU
+          if grep -rl 'KSU_SUSFS' --include='Kconfig*' . >/dev/null 2>&1; then
+            ./scripts/config --file out/.config -e KSU_SUSFS
+          else
+            echo "No CONFIG_KSU_SUSFS symbol found in this source tree - leaving SuSFS config untouched."
+          fi
+          # ZRAM is intentionally left exactly as a04s.config set it - not forced either way.
+          make "${ARGS[@]}" olddefconfig
+
+          echo "---- resulting config (key options) ----"
+          grep -E 'CONFIG_KSU=|CONFIG_KSU_SUSFS|SELINUX_DEVELOP|SECURITY_DEFEX|CONFIG_PROCA|CONFIG_FIVE|CONFIG_ZRAM|CONFIG_LOCALVERSION' out/.config || true
+          grep -q '^CONFIG_KSU=y' out/.config
+          ! grep -qE '^CONFIG_(SECURITY_DEFEX|PROCA|FIVE)=y' out/.config
+          grep -q '^# CONFIG_SECURITY_SELINUX_DEVELOP is not set' out/.config
+
+      - name: Build kernel Image
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          ARGS=(-C "$(pwd)" O="$(pwd)/out" ARCH=arm64 CROSS_COMPILE="$BUILD_CROSS_COMPILE" CC="$BUILD_CC")
+
+          set +e
+          make "${ARGS[@]}" -j4 Image >/tmp/build.log 2>&1
+          status=$?
+          set -e
+
+          if [ $status -ne 0 ]; then
+            echo "::warning::-j4 build failed, retrying with -j2"
+            set +e
+            make "${ARGS[@]}" -j2 Image >/tmp/build.log 2>&1
+            status=$?
+            set -e
+          fi
+
+          if [ $status -ne 0 ]; then
+            echo "=== FIRST REAL ERRORS ==="
+            grep -nE "(^|: )error:|Error [0-9]|undefined reference|multiple definition|ld\.lld:|FAILED" /tmp/build.log | head -n 40 || true
+            echo "=== LAST 60 LINES ==="
+            tail -n 60 /tmp/build.log || true
+            exit 1
+          fi
+
+          test -f out/arch/arm64/boot/Image
+
+      - name: Fetch magiskboot (official Magisk release, never dd/od manual unpack)
+        run: |
+          set -euo pipefail
+          mkdir -p tools_out
+          if [ -f kernel_src/tools/magiskboot ]; then
+            echo "Using magiskboot bundled in the kernel repo."
+            cp kernel_src/tools/magiskboot tools_out/magiskboot
+          else
+            echo "Fetching magiskboot from the latest topjohnwu/Magisk release..."
+            curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              "https://api.github.com/repos/topjohnwu/Magisk/releases/latest" -o /tmp/magisk_release.json
+            apk_url=$(python3 -c "
+          import json
+          d = json.load(open('/tmp/magisk_release.json', encoding='utf-8'))
+          a = [x for x in d.get('assets', []) if x.get('name','').endswith('.apk')]
+          assert a, 'no apk asset in latest Magisk release'
+          print(a[0]['browser_download_url'])
+          ")
+            curl -fsSL --retry 3 --retry-delay 2 "$apk_url" -o /tmp/Magisk.apk
+            unzip -p /tmp/Magisk.apk lib/arm64-v8a/libmagiskboot.so > tools_out/magiskboot
+          fi
+          chmod 755 tools_out/magiskboot
+          test -s tools_out/magiskboot
+
+      - name: Package TWRP flashable zip (keeps stock ramdisk via magiskboot)
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist/zip/META-INF/com/google/android dist/zip/tools
+          cp kernel_src/out/arch/arm64/boot/Image dist/Image
+          cp kernel_src/out/arch/arm64/boot/Image dist/zip/Image
+          cp tools_out/magiskboot dist/zip/tools/magiskboot
+
+          cat > dist/zip/META-INF/com/google/android/updater-script <<'EOF'
+          #
+          EOF
+
+          cat > dist/zip/META-INF/com/google/android/update-binary <<'SH'
+          #!/sbin/sh
+          OUTFD=$2
+          ZIP=$3
+          ui_print() { echo -e "ui_print $1\nui_print " > /proc/self/fd/$OUTFD; }
+          abort() { ui_print "$1"; ui_print "ABORTED. Nothing was written to the boot partition."; exit 1; }
+
+          BOOT_DST="/dev/block/by-name/boot"
+          WORK=/tmp/a047f_kernel_swap
+          BK_DIR=/sdcard/SM-A047F-Kernel-Backup
+          TS=$(date +%Y%m%d_%H%M%S 2>/dev/null || echo now)
+          BACKUP="$BK_DIR/boot_backup_${TS}.img"
+
+          ui_print "=========================================="
+          ui_print "  SM-A047F kernel swap (magiskboot, stock ramdisk kept)"
+          ui_print "=========================================="
+
+          [ -e "$BOOT_DST" ] || abort "ERROR: $BOOT_DST not found."
+          rm -rf "$WORK"; mkdir -p "$WORK" "$BK_DIR"
+
+          unzip -o "$ZIP" tools/magiskboot Image -d "$WORK" >/dev/null 2>&1
+          MAGISKBOOT="$WORK/tools/magiskboot"
+          [ -x "$MAGISKBOOT" ] || chmod 755 "$MAGISKBOOT" 2>/dev/null
+          [ -x "$MAGISKBOOT" ] || abort "ERROR: magiskboot missing or not executable inside this zip."
+          [ -f "$WORK/Image" ] || abort "ERROR: Image missing inside this zip."
+
+          ui_print "[1/4] Backing up current boot to $BACKUP ..."
+          dd if="$BOOT_DST" of="$BACKUP" bs=4M conv=fsync 2>/dev/null || abort "ERROR: backup write failed."
+          bksz=$(wc -c < "$BACKUP" 2>/dev/null)
+          [ "$bksz" -gt 1000000 ] 2>/dev/null || abort "ERROR: backup looks too small/corrupt ($bksz bytes)."
+          ui_print "    Backup OK ($bksz bytes)."
+
+          cd "$WORK"
+          ui_print "[2/4] Unpacking boot with magiskboot..."
+          ./tools/magiskboot unpack -h "$BACKUP"
+          if [ $? -ne 0 ] || [ ! -f kernel ]; then
+            abort "ERROR: magiskboot unpack failed. Stopping before any write."
+          fi
+
+          ui_print "[3/4] Swapping kernel, repacking (ramdisk/dtb untouched)..."
+          cp Image kernel
+          ./tools/magiskboot repack "$BACKUP" new-boot.img
+          if [ $? -ne 0 ] || [ ! -s new-boot.img ]; then
+            abort "ERROR: magiskboot repack failed or produced an empty image. Stopping before any write."
+          fi
+          newsz=$(wc -c < new-boot.img)
+          origsz=$(wc -c < "$BACKUP")
+          if [ "$newsz" -gt "$origsz" ]; then
+            abort "ERROR: repacked image ($newsz bytes) is larger than boot partition capacity ($origsz bytes). Stopping."
+          fi
+          ui_print "    Repack OK: $newsz bytes (capacity $origsz bytes)."
+
+          ui_print "[4/4] Writing new boot image..."
+          dd if=new-boot.img of="$BOOT_DST" bs=4M conv=fsync || abort "ERROR: write failed partway. Restore with: dd if=$BACKUP of=$BOOT_DST"
+          cp new-boot.img "$BK_DIR/boot_flashed_${TS}.img" 2>/dev/null
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            : > "$BK_DIR/SHA256SUMS_${TS}.txt"
+            for f in "$BACKUP" "$BK_DIR/boot_flashed_${TS}.img" "$WORK/Image"; do
+              sum=$(sha256sum "$f" 2>/dev/null | awk '{print $1}')
+              [ -n "$sum" ] && echo "$sum  $(basename "$f")" >> "$BK_DIR/SHA256SUMS_${TS}.txt"
+            done
+          fi
+
+          rm -rf "$WORK"
+          ui_print " "
+          ui_print "=========================================="
+          ui_print "  Original boot backed up at: $BACKUP"
+          ui_print "  Reboot when ready."
+          ui_print "=========================================="
+          exit 0
+          SH
+          chmod 755 dist/zip/META-INF/com/google/android/update-binary
+          sh -n dist/zip/META-INF/com/google/android/update-binary
+
+          ( cd dist/zip && zip -qr ../SM-A047F-TWRP-KeepRamdisk.zip META-INF tools Image )
+          ( cd dist && sha256sum SM-A047F-TWRP-KeepRamdisk.zip Image > SHA256SUMS.txt && cat SHA256SUMS.txt )
+
+      - name: Upload kernel + TWRP zip artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm-a047f-clean-kernel-susfs
+          path: |
+            dist/SM-A047F-TWRP-KeepRamdisk.zip
+            dist/Image
+            dist/SHA256SUMS.txt
+          retention-days: 7
+
+  fetch_manager:
+    needs: resolve_ksu
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    steps:
+      - name: Fetch KernelSU-Next Manager APK matching resolved tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf apk_out && mkdir -p apk_out
+          TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
+          REPO="${{ inputs.ksu_repo }}"
+          # Forks (e.g. pershoot/KernelSU-Next) often don't publish a normal
+          # GitHub Release for a plain branch ref like dev-susfs - their
+          # manager APK may only come from a separate CI workflow's build
+          # artifacts instead. This call is best-effort (continue-on-error
+          # is set on the job) and may legitimately find nothing for such refs.
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -H "Accept: application/vnd.github+json" \
+            -H "User-Agent: sm-a047f-ci" \
+            ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+            "https://api.github.com/repos/${REPO}/releases/tags/${TAG}" \
+            -o /tmp/ksu_release.json
+          python3 - <<'PY'
+          import json, urllib.request
+          data = json.load(open("/tmp/ksu_release.json", encoding="utf-8"))
+          assets = [a for a in data.get("assets", []) if a.get("name", "").endswith(".apk")]
+          assert assets, "No APK asset found for this tag"
+          preferred = [a for a in assets if "release" in a["name"].lower() and "debug" not in a["name"].lower()]
+          chosen = (preferred or assets)[0]
+          req = urllib.request.Request(chosen["browser_download_url"], headers={"User-Agent": "sm-a047f-ci"})
+          with urllib.request.urlopen(req, timeout=60) as resp, open(f"apk_out/{chosen['name']}", "wb") as out:
+              out.write(resp.read())
+          print("Downloaded:", chosen["name"])
+          PY
+          (cd apk_out && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload Manager APK matching this kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksu-next-manager-matching-tag
+          path: apk_out/*
+          retention-days: 7name: SM-A047F Clean Kernel (Keep SuSFS) + Manager
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Source kernel git URL (4.19.198 a04s)"
+        required: true
+        default: "https://github.com/dinhcuongtran580-creator/android_kernel_a047f_eur.git"
+      kernel_ref:
+        description: "Branch, tag, or commit"
+        required: true
+        default: "sus"
+      ksu_repo:
+        description: "KernelSU-Next repo as owner/name. Default is pershoot/KernelSU-Next (carries CONFIG_KSU_MANUAL_HOOK, avoids KPROBES - needed on Exynos 850 EL3 .text protection). NOTE: this fork's own maintainer has said it is not production-ready - use at your own risk. The upstream KernelSU-Next/KernelSU-Next repo's current Kconfig hard-requires KPROBES, which a04s.config explicitly disables."
+        required: true
+        default: "pershoot/KernelSU-Next"
+      ksu_ref:
+        description: "KernelSU-Next tag/branch/commit ('latest' only works against the official KernelSU-Next/KernelSU-Next repo). For the pershoot fork, dev-susfs is its SuSFS-integrated branch."
+        required: false
+        default: "dev-susfs"
+      susfs_patch_path:
+        description: "Relative path to an optional extra SuSFS patch inside the workspace"
+        required: false
+        default: ""
+      kbuild_user:
+        description: "Build user (avoid dirty local tags)"
+        required: true
+        default: "builder"
+      kbuild_host:
+        description: "Build host (avoid dirty local tags)"
+        required: true
+        default: "ci"
+
+permissions:
+  contents: read
+
+jobs:
+  resolve_ksu:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
+    steps:
+      - name: Resolve KernelSU-Next tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          REF="${{ inputs.ksu_ref }}"
+          REPO="${{ inputs.ksu_repo }}"
+          if [ "$REF" != "latest" ]; then
+            echo "tag_name=$REF" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$REPO" != "KernelSU-Next/KernelSU-Next" ]; then
+            echo "::error::ksu_ref=latest only resolves releases for the official KernelSU-Next/KernelSU-Next repo. For ksu_repo=$REPO, set ksu_ref explicitly to a branch/tag/commit (e.g. dev-susfs)."
+            exit 1
+          fi
+
+          if curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+              "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/latest" \
+              -o /tmp/latest.json 2>/tmp/latest_err.txt; then
+            TAG=$(python3 -c "import json;print(json.load(open('/tmp/latest.json'))['tag_name'])" 2>/dev/null || true)
+          fi
+
+          if [ -z "${TAG:-}" ]; then
+            echo "::warning::releases/latest failed or empty, falling back to /releases list"
+            curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+              "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases?per_page=10" \
+              -o /tmp/list.json
+            TAG=$(python3 -c "
+          import json
+          rels = json.load(open('/tmp/list.json'))
+          for r in rels:
+              if not r.get('prerelease') and not r.get('draft'):
+                  print(r['tag_name']); break
+          ")
+          fi
+
+          [ -n "$TAG" ] || { echo "::error::could not resolve a KernelSU-Next tag"; exit 1; }
+          echo "Resolved tag: $TAG"
+          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+
+  build_kernel:
+    needs: resolve_ksu
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates cpio curl flex \
+            git kmod libelf-dev libncurses5-dev libssl-dev lz4 openssl python3 tar unzip xz-utils zip
+
+      - name: Clone kernel source WITH its own bundled toolchain
+        run: |
+          set -euo pipefail
+          rm -rf kernel_src
+          git clone --branch "${{ inputs.kernel_ref }}" --recurse-submodules --shallow-submodules --depth=1 \
+            "${{ inputs.kernel_repo }}" kernel_src
+          git -C kernel_src status --porcelain
+          test -x kernel_src/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-gcc \
+            || { echo "::error::bundled gcc 4.9 toolchain missing at the expected path"; exit 1; }
+          test -x kernel_src/toolchain/clang/host/linux-x86/clang-r353983c/bin/clang \
+            || { echo "::error::bundled clang-r353983c toolchain missing at the expected path"; exit 1; }
+
+      - name: Survey hand-patched VFS hook points (before any cleanup)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          echo "---- files referencing ksu_hook.h or KernelSU-Next directly ----"
+          grep -rln 'ksu_hook\.h\|KernelSU-Next' --include='*.c' --include='*.h' . 2>/dev/null || echo "(none found)"
+          echo "---- context around each include ----"
+          grep -rn -B3 -A1 'ksu_hook\.h' --include='*.c' . 2>/dev/null || true
+
+      - name: Clean any previous manual KernelSU-Next integration
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          # Remove the old hand-wired integration (a plain clone into
+          # KernelSU-Next/ plus matching lines the kernel maintainer wrote by
+          # hand for one specific old version). Mixing that with the official
+          # setup.sh below would register CONFIG_KSU twice from two different
+          # driver directories - leave exactly one integration path in place.
+          rm -rf KernelSU-Next
+          sed -i '/KernelSU-Next/d' drivers/Kconfig 2>/dev/null || true
+          sed -i '/KernelSU-Next/d' drivers/Makefile 2>/dev/null || true
+          git status --porcelain drivers/Kconfig drivers/Makefile || true
+
+      - name: Integrate KernelSU-Next via its own official setup.sh
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
+          REPO="${{ inputs.ksu_repo }}"
+          # setup.sh hardcodes which repo it clones INSIDE the script itself
+          # (an OWNER/REPO variable near the top), so we must fetch the copy
+          # that lives inside the target fork/branch, not always the
+          # upstream one - otherwise it would silently integrate the wrong
+          # source regardless of ksu_repo.
+          curl -LSs "https://raw.githubusercontent.com/${REPO}/${TAG}/kernel/setup.sh" -o /tmp/ksu_setup.sh
+          grep -q 'OWNER=' /tmp/ksu_setup.sh || { echo "::error::could not fetch kernel/setup.sh from ${REPO}@${TAG} - check ksu_repo/ksu_ref are correct."; exit 1; }
+          echo "---- setup.sh OWNER/REPO it will clone from ----"
+          grep -E '^(OWNER|REPO)=' /tmp/ksu_setup.sh
+          bash /tmp/ksu_setup.sh "$TAG"
+          # setup.sh clones the full repo into KernelSU-Next/ at the tree root,
+          # then creates drivers/kernelsu as a relative symlink into its
+          # kernel/ subdirectory - that symlink, not a root-level "kernelsu"
+          # directory, is what to check for.
+          test -e drivers/kernelsu || { echo "::error::setup.sh did not create drivers/kernelsu. Aborting - nothing further will be built."; exit 1; }
+          grep -q 'kernelsu' drivers/Makefile || { echo "::error::setup.sh did not wire kernelsu/ into drivers/Makefile. Aborting."; exit 1; }
+          grep -q 'kernelsu' drivers/Kconfig || { echo "::error::setup.sh did not wire kernelsu/ into drivers/Kconfig. Aborting."; exit 1; }
+          echo "KernelSU Next ($TAG) integrated via official setup.sh:"
+          git -C KernelSU-Next rev-parse --short HEAD 2>/dev/null || true
+          echo "commit count: $(git -C KernelSU-Next rev-list --count HEAD 2>/dev/null || echo unknown)"
+
+          echo "---- KernelSU-Next Kconfig (this exact tag) ----"
+          cat KernelSU-Next/kernel/Kconfig
+          echo "---- hook-mode related options (grep) ----"
+          grep -B2 -A6 -iE 'hook|kprobe' KernelSU-Next/kernel/Kconfig || true
+
+      - name: Apply optional extra SuSFS patch (sus branch hooks are kept as-is)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          if [ -n "${{ inputs.susfs_patch_path }}" ]; then
+            test -f "../${{ inputs.susfs_patch_path }}" || { echo "::error::patch not found: ${{ inputs.susfs_patch_path }}"; exit 1; }
+            git apply --check "../${{ inputs.susfs_patch_path }}"
+            git apply "../${{ inputs.susfs_patch_path }}"
+            echo "Extra SuSFS patch applied."
+          else
+            echo "No extra patch given - keeping the sus branch's existing SuSFS hooks untouched."
+          fi
+
+      - name: Set up build environment
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          echo "RDIR=$(pwd)" >> "$GITHUB_ENV"
+          echo "ARCH=arm64" >> "$GITHUB_ENV"
+          echo "PLATFORM_VERSION=12" >> "$GITHUB_ENV"
+          echo "ANDROID_MAJOR_VERSION=s" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_USER=${{ inputs.kbuild_user }}" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_HOST=${{ inputs.kbuild_host }}" >> "$GITHUB_ENV"
+          echo "BUILD_CROSS_COMPILE=$(pwd)/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-" >> "$GITHUB_ENV"
+          echo "BUILD_CC=$(pwd)/toolchain/clang/host/linux-x86/clang-r353983c/bin/clang" >> "$GITHUB_ENV"
+
+      - name: Configure (the repo's own 3 config fragments)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          mkdir -p out
+          echo -e "CONFIG_LOCALVERSION_AUTO=n\nCONFIG_LOCALVERSION=\"-${KBUILD_BUILD_USER}\"\n" > arch/arm64/configs/version.config
+          ARGS=(-C "$(pwd)" O="$(pwd)/out" ARCH=arm64 CROSS_COMPILE="$BUILD_CROSS_COMPILE" CC="$BUILD_CC")
+
+          make "${ARGS[@]}" exynos850-a04sxx_defconfig a04s.config version.config
+
+          ./scripts/config --file out/.config \
+            -d SECURITY_SELINUX_DEVELOP -d SECURITY_DEFEX -d PROCA -d FIVE -e KSU
+          if grep -rl 'KSU_SUSFS' --include='Kconfig*' . >/dev/null 2>&1; then
+            ./scripts/config --file out/.config -e KSU_SUSFS
+          else
+            echo "No CONFIG_KSU_SUSFS symbol found in this source tree - leaving SuSFS config untouched."
+          fi
+          # ZRAM is intentionally left exactly as a04s.config set it - not forced either way.
+          make "${ARGS[@]}" olddefconfig
+
+          echo "---- resulting config (key options) ----"
+          grep -E 'CONFIG_KSU=|CONFIG_KSU_SUSFS|SELINUX_DEVELOP|SECURITY_DEFEX|CONFIG_PROCA|CONFIG_FIVE|CONFIG_ZRAM|CONFIG_LOCALVERSION' out/.config || true
+          grep -q '^CONFIG_KSU=y' out/.config
+          ! grep -qE '^CONFIG_(SECURITY_DEFEX|PROCA|FIVE)=y' out/.config
+          grep -q '^# CONFIG_SECURITY_SELINUX_DEVELOP is not set' out/.config
+
+      - name: Build kernel Image
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          ARGS=(-C "$(pwd)" O="$(pwd)/out" ARCH=arm64 CROSS_COMPILE="$BUILD_CROSS_COMPILE" CC="$BUILD_CC")
+
+          set +e
+          make "${ARGS[@]}" -j4 Image >/tmp/build.log 2>&1
+          status=$?
+          set -e
+
+          if [ $status -ne 0 ]; then
+            echo "::warning::-j4 build failed, retrying with -j2"
+            set +e
+            make "${ARGS[@]}" -j2 Image >/tmp/build.log 2>&1
+            status=$?
+            set -e
+          fi
+
+          if [ $status -ne 0 ]; then
+            echo "=== FIRST REAL ERRORS ==="
+            grep -nE "(^|: )error:|Error [0-9]|undefined reference|multiple definition|ld\.lld:|FAILED" /tmp/build.log | head -n 40 || true
+            echo "=== LAST 60 LINES ==="
+            tail -n 60 /tmp/build.log || true
+            exit 1
+          fi
+
+          test -f out/arch/arm64/boot/Image
+
+      - name: Fetch magiskboot (official Magisk release, never dd/od manual unpack)
+        run: |
+          set -euo pipefail
+          mkdir -p tools_out
+          if [ -f kernel_src/tools/magiskboot ]; then
+            echo "Using magiskboot bundled in the kernel repo."
+            cp kernel_src/tools/magiskboot tools_out/magiskboot
+          else
+            echo "Fetching magiskboot from the latest topjohnwu/Magisk release..."
+            curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              "https://api.github.com/repos/topjohnwu/Magisk/releases/latest" -o /tmp/magisk_release.json
+            apk_url=$(python3 -c "
+          import json
+          d = json.load(open('/tmp/magisk_release.json', encoding='utf-8'))
+          a = [x for x in d.get('assets', []) if x.get('name','').endswith('.apk')]
+          assert a, 'no apk asset in latest Magisk release'
+          print(a[0]['browser_download_url'])
+          ")
+            curl -fsSL --retry 3 --retry-delay 2 "$apk_url" -o /tmp/Magisk.apk
+            unzip -p /tmp/Magisk.apk lib/arm64-v8a/libmagiskboot.so > tools_out/magiskboot
+          fi
+          chmod 755 tools_out/magiskboot
+          test -s tools_out/magiskboot
+
+      - name: Package TWRP flashable zip (keeps stock ramdisk via magiskboot)
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist/zip/META-INF/com/google/android dist/zip/tools
+          cp kernel_src/out/arch/arm64/boot/Image dist/Image
+          cp kernel_src/out/arch/arm64/boot/Image dist/zip/Image
+          cp tools_out/magiskboot dist/zip/tools/magiskboot
+
+          cat > dist/zip/META-INF/com/google/android/updater-script <<'EOF'
+          #
+          EOF
+
+          cat > dist/zip/META-INF/com/google/android/update-binary <<'SH'
+          #!/sbin/sh
+          OUTFD=$2
+          ZIP=$3
+          ui_print() { echo -e "ui_print $1\nui_print " > /proc/self/fd/$OUTFD; }
+          abort() { ui_print "$1"; ui_print "ABORTED. Nothing was written to the boot partition."; exit 1; }
+
+          BOOT_DST="/dev/block/by-name/boot"
+          WORK=/tmp/a047f_kernel_swap
+          BK_DIR=/sdcard/SM-A047F-Kernel-Backup
+          TS=$(date +%Y%m%d_%H%M%S 2>/dev/null || echo now)
+          BACKUP="$BK_DIR/boot_backup_${TS}.img"
+
+          ui_print "=========================================="
+          ui_print "  SM-A047F kernel swap (magiskboot, stock ramdisk kept)"
+          ui_print "=========================================="
+
+          [ -e "$BOOT_DST" ] || abort "ERROR: $BOOT_DST not found."
+          rm -rf "$WORK"; mkdir -p "$WORK" "$BK_DIR"
+
+          unzip -o "$ZIP" tools/magiskboot Image -d "$WORK" >/dev/null 2>&1
+          MAGISKBOOT="$WORK/tools/magiskboot"
+          [ -x "$MAGISKBOOT" ] || chmod 755 "$MAGISKBOOT" 2>/dev/null
+          [ -x "$MAGISKBOOT" ] || abort "ERROR: magiskboot missing or not executable inside this zip."
+          [ -f "$WORK/Image" ] || abort "ERROR: Image missing inside this zip."
+
+          ui_print "[1/4] Backing up current boot to $BACKUP ..."
+          dd if="$BOOT_DST" of="$BACKUP" bs=4M conv=fsync 2>/dev/null || abort "ERROR: backup write failed."
+          bksz=$(wc -c < "$BACKUP" 2>/dev/null)
+          [ "$bksz" -gt 1000000 ] 2>/dev/null || abort "ERROR: backup looks too small/corrupt ($bksz bytes)."
+          ui_print "    Backup OK ($bksz bytes)."
+
+          cd "$WORK"
+          ui_print "[2/4] Unpacking boot with magiskboot..."
+          ./tools/magiskboot unpack -h "$BACKUP"
+          if [ $? -ne 0 ] || [ ! -f kernel ]; then
+            abort "ERROR: magiskboot unpack failed. Stopping before any write."
+          fi
+
+          ui_print "[3/4] Swapping kernel, repacking (ramdisk/dtb untouched)..."
+          cp Image kernel
+          ./tools/magiskboot repack "$BACKUP" new-boot.img
+          if [ $? -ne 0 ] || [ ! -s new-boot.img ]; then
+            abort "ERROR: magiskboot repack failed or produced an empty image. Stopping before any write."
+          fi
+          newsz=$(wc -c < new-boot.img)
+          origsz=$(wc -c < "$BACKUP")
+          if [ "$newsz" -gt "$origsz" ]; then
+            abort "ERROR: repacked image ($newsz bytes) is larger than boot partition capacity ($origsz bytes). Stopping."
+          fi
+          ui_print "    Repack OK: $newsz bytes (capacity $origsz bytes)."
+
+          ui_print "[4/4] Writing new boot image..."
+          dd if=new-boot.img of="$BOOT_DST" bs=4M conv=fsync || abort "ERROR: write failed partway. Restore with: dd if=$BACKUP of=$BOOT_DST"
+          cp new-boot.img "$BK_DIR/boot_flashed_${TS}.img" 2>/dev/null
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            : > "$BK_DIR/SHA256SUMS_${TS}.txt"
+            for f in "$BACKUP" "$BK_DIR/boot_flashed_${TS}.img" "$WORK/Image"; do
+              sum=$(sha256sum "$f" 2>/dev/null | awk '{print $1}')
+              [ -n "$sum" ] && echo "$sum  $(basename "$f")" >> "$BK_DIR/SHA256SUMS_${TS}.txt"
+            done
+          fi
+
+          rm -rf "$WORK"
+          ui_print " "
+          ui_print "=========================================="
+          ui_print "  Original boot backed up at: $BACKUP"
+          ui_print "  Reboot when ready."
+          ui_print "=========================================="
+          exit 0
+          SH
+          chmod 755 dist/zip/META-INF/com/google/android/update-binary
+          sh -n dist/zip/META-INF/com/google/android/update-binary
+
+          ( cd dist/zip && zip -qr ../SM-A047F-TWRP-KeepRamdisk.zip META-INF tools Image )
+          ( cd dist && sha256sum SM-A047F-TWRP-KeepRamdisk.zip Image > SHA256SUMS.txt && cat SHA256SUMS.txt )
+
+      - name: Upload kernel + TWRP zip artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm-a047f-clean-kernel-susfs
+          path: |
+            dist/SM-A047F-TWRP-KeepRamdisk.zip
+            dist/Image
+            dist/SHA256SUMS.txt
+          retention-days: 7
+
+  fetch_manager:
+    needs: resolve_ksu
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    steps:
+      - name: Fetch KernelSU-Next Manager APK matching resolved tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf apk_out && mkdir -p apk_out
+          TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
+          REPO="${{ inputs.ksu_repo }}"
+          # Forks (e.g. pershoot/KernelSU-Next) often don't publish a normal
+          # GitHub Release for a plain branch ref like dev-susfs - their
+          # manager APK may only come from a separate CI workflow's build
+          # artifacts instead. This call is best-effort (continue-on-error
+          # is set on the job) and may legitimately find nothing for such refs.
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -H "Accept: application/vnd.github+json" \
+            -H "User-Agent: sm-a047f-ci" \
+            ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+            "https://api.github.com/repos/${REPO}/releases/tags/${TAG}" \
+            -o /tmp/ksu_release.json
+          python3 - <<'PY'
+          import json, urllib.request
+          data = json.load(open("/tmp/ksu_release.json", encoding="utf-8"))
+          assets = [a for a in data.get("assets", []) if a.get("name", "").endswith(".apk")]
+          assert assets, "No APK asset found for this tag"
+          preferred = [a for a in assets if "release" in a["name"].lower() and "debug" not in a["name"].lower()]
+          chosen = (preferred or assets)[0]
+          req = urllib.request.Request(chosen["browser_download_url"], headers={"User-Agent": "sm-a047f-ci"})
+          with urllib.request.urlopen(req, timeout=60) as resp, open(f"apk_out/{chosen['name']}", "wb") as out:
+              out.write(resp.read())
+          print("Downloaded:", chosen["name"])
+          PY
+          (cd apk_out && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload Manager APK matching this kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksu-next-manager-matching-tag
+          path: apk_out/*
+          retention-days: 7name: SM-A047F Clean Kernel (Keep SuSFS) + Manager
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Source kernel git URL (4.19.198 a04s)"
+        required: true
+        default: "https://github.com/dinhcuongtran580-creator/android_kernel_a047f_eur.git"
+      kernel_ref:
+        description: "Branch, tag, or commit"
+        required: true
+        default: "sus"
+      ksu_repo:
+        description: "KernelSU-Next repo as owner/name. Default is pershoot/KernelSU-Next (carries CONFIG_KSU_MANUAL_HOOK, avoids KPROBES - needed on Exynos 850 EL3 .text protection). NOTE: this fork's own maintainer has said it is not production-ready - use at your own risk. The upstream KernelSU-Next/KernelSU-Next repo's current Kconfig hard-requires KPROBES, which a04s.config explicitly disables."
+        required: true
+        default: "pershoot/KernelSU-Next"
+      ksu_ref:
+        description: "KernelSU-Next tag/branch/commit ('latest' only works against the official KernelSU-Next/KernelSU-Next repo). For the pershoot fork, dev-susfs is its SuSFS-integrated branch."
+        required: false
+        default: "dev-susfs"
+      susfs_patch_path:
+        description: "Relative path to an optional extra SuSFS patch inside the workspace"
+        required: false
+        default: ""
+      kbuild_user:
+        description: "Build user (avoid dirty local tags)"
+        required: true
+        default: "builder"
+      kbuild_host:
+        description: "Build host (avoid dirty local tags)"
+        required: true
+        default: "ci"
+
+permissions:
+  contents: read
+
+jobs:
+  resolve_ksu:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
+    steps:
+      - name: Resolve KernelSU-Next tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          REF="${{ inputs.ksu_ref }}"
+          REPO="${{ inputs.ksu_repo }}"
+          if [ "$REF" != "latest" ]; then
+            echo "tag_name=$REF" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$REPO" != "KernelSU-Next/KernelSU-Next" ]; then
+            echo "::error::ksu_ref=latest only resolves releases for the official KernelSU-Next/KernelSU-Next repo. For ksu_repo=$REPO, set ksu_ref explicitly to a branch/tag/commit (e.g. dev-susfs)."
+            exit 1
+          fi
+
+          if curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+              "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/latest" \
+              -o /tmp/latest.json 2>/tmp/latest_err.txt; then
+            TAG=$(python3 -c "import json;print(json.load(open('/tmp/latest.json'))['tag_name'])" 2>/dev/null || true)
+          fi
+
+          if [ -z "${TAG:-}" ]; then
+            echo "::warning::releases/latest failed or empty, falling back to /releases list"
+            curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+              "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases?per_page=10" \
+              -o /tmp/list.json
+            TAG=$(python3 -c "
+          import json
+          rels = json.load(open('/tmp/list.json'))
+          for r in rels:
+              if not r.get('prerelease') and not r.get('draft'):
+                  print(r['tag_name']); break
+          ")
+          fi
+
+          [ -n "$TAG" ] || { echo "::error::could not resolve a KernelSU-Next tag"; exit 1; }
+          echo "Resolved tag: $TAG"
+          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+
+  build_kernel:
+    needs: resolve_ksu
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates cpio curl flex \
+            git kmod libelf-dev libncurses5-dev libssl-dev lz4 openssl python3 tar unzip xz-utils zip
+
+      - name: Clone kernel source WITH its own bundled toolchain
+        run: |
+          set -euo pipefail
+          rm -rf kernel_src
+          git clone --branch "${{ inputs.kernel_ref }}" --recurse-submodules --shallow-submodules --depth=1 \
+            "${{ inputs.kernel_repo }}" kernel_src
+          git -C kernel_src status --porcelain
+          test -x kernel_src/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-gcc \
+            || { echo "::error::bundled gcc 4.9 toolchain missing at the expected path"; exit 1; }
+          test -x kernel_src/toolchain/clang/host/linux-x86/clang-r353983c/bin/clang \
+            || { echo "::error::bundled clang-r353983c toolchain missing at the expected path"; exit 1; }
+
+      - name: Survey hand-patched VFS hook points (before any cleanup)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          echo "---- files referencing ksu_hook.h or KernelSU-Next directly ----"
+          grep -rln 'ksu_hook\.h\|KernelSU-Next' --include='*.c' --include='*.h' . 2>/dev/null || echo "(none found)"
+          echo "---- context around each include ----"
+          grep -rn -B3 -A1 'ksu_hook\.h' --include='*.c' . 2>/dev/null || true
+
+      - name: Clean any previous manual KernelSU-Next integration
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          # Remove the old hand-wired integration (a plain clone into
+          # KernelSU-Next/ plus matching lines the kernel maintainer wrote by
+          # hand for one specific old version). Mixing that with the official
+          # setup.sh below would register CONFIG_KSU twice from two different
+          # driver directories - leave exactly one integration path in place.
+          rm -rf KernelSU-Next
+          sed -i '/KernelSU-Next/d' drivers/Kconfig 2>/dev/null || true
+          sed -i '/KernelSU-Next/d' drivers/Makefile 2>/dev/null || true
+          git status --porcelain drivers/Kconfig drivers/Makefile || true
+
+      - name: Integrate KernelSU-Next via its own official setup.sh
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
+          REPO="${{ inputs.ksu_repo }}"
+          # setup.sh hardcodes which repo it clones INSIDE the script itself
+          # (an OWNER/REPO variable near the top), so we must fetch the copy
+          # that lives inside the target fork/branch, not always the
+          # upstream one - otherwise it would silently integrate the wrong
+          # source regardless of ksu_repo.
+          curl -LSs "https://raw.githubusercontent.com/${REPO}/${TAG}/kernel/setup.sh" -o /tmp/ksu_setup.sh
+          grep -q 'OWNER=' /tmp/ksu_setup.sh || { echo "::error::could not fetch kernel/setup.sh from ${REPO}@${TAG} - check ksu_repo/ksu_ref are correct."; exit 1; }
+          echo "---- setup.sh OWNER/REPO it will clone from ----"
+          grep -E '^(OWNER|REPO)=' /tmp/ksu_setup.sh
+          bash /tmp/ksu_setup.sh "$TAG"
+          # setup.sh clones the full repo into KernelSU-Next/ at the tree root,
+          # then creates drivers/kernelsu as a relative symlink into its
+          # kernel/ subdirectory - that symlink, not a root-level "kernelsu"
+          # directory, is what to check for.
+          test -e drivers/kernelsu || { echo "::error::setup.sh did not create drivers/kernelsu. Aborting - nothing further will be built."; exit 1; }
+          grep -q 'kernelsu' drivers/Makefile || { echo "::error::setup.sh did not wire kernelsu/ into drivers/Makefile. Aborting."; exit 1; }
+          grep -q 'kernelsu' drivers/Kconfig || { echo "::error::setup.sh did not wire kernelsu/ into drivers/Kconfig. Aborting."; exit 1; }
+          echo "KernelSU Next ($TAG) integrated via official setup.sh:"
+          git -C KernelSU-Next rev-parse --short HEAD 2>/dev/null || true
+          echo "commit count: $(git -C KernelSU-Next rev-list --count HEAD 2>/dev/null || echo unknown)"
+
+          echo "---- KernelSU-Next Kconfig (this exact tag) ----"
+          cat KernelSU-Next/kernel/Kconfig
+          echo "---- hook-mode related options (grep) ----"
+          grep -B2 -A6 -iE 'hook|kprobe' KernelSU-Next/kernel/Kconfig || true
+
+      - name: Apply optional extra SuSFS patch (sus branch hooks are kept as-is)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          if [ -n "${{ inputs.susfs_patch_path }}" ]; then
+            test -f "../${{ inputs.susfs_patch_path }}" || { echo "::error::patch not found: ${{ inputs.susfs_patch_path }}"; exit 1; }
+            git apply --check "../${{ inputs.susfs_patch_path }}"
+            git apply "../${{ inputs.susfs_patch_path }}"
+            echo "Extra SuSFS patch applied."
+          else
+            echo "No extra patch given - keeping the sus branch's existing SuSFS hooks untouched."
+          fi
+
+      - name: Set up build environment
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          echo "RDIR=$(pwd)" >> "$GITHUB_ENV"
+          echo "ARCH=arm64" >> "$GITHUB_ENV"
+          echo "PLATFORM_VERSION=12" >> "$GITHUB_ENV"
+          echo "ANDROID_MAJOR_VERSION=s" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_USER=${{ inputs.kbuild_user }}" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_HOST=${{ inputs.kbuild_host }}" >> "$GITHUB_ENV"
+          echo "BUILD_CROSS_COMPILE=$(pwd)/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-" >> "$GITHUB_ENV"
+          echo "BUILD_CC=$(pwd)/toolchain/clang/host/linux-x86/clang-r353983c/bin/clang" >> "$GITHUB_ENV"
+
+      - name: Configure (the repo's own 3 config fragments)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          mkdir -p out
+          echo -e "CONFIG_LOCALVERSION_AUTO=n\nCONFIG_LOCALVERSION=\"-${KBUILD_BUILD_USER}\"\n" > arch/arm64/configs/version.config
+          ARGS=(-C "$(pwd)" O="$(pwd)/out" ARCH=arm64 CROSS_COMPILE="$BUILD_CROSS_COMPILE" CC="$BUILD_CC")
+
+          make "${ARGS[@]}" exynos850-a04sxx_defconfig a04s.config version.config
+
+          ./scripts/config --file out/.config \
+            -d SECURITY_SELINUX_DEVELOP -d SECURITY_DEFEX -d PROCA -d FIVE -e KSU
+          if grep -rl 'KSU_SUSFS' --include='Kconfig*' . >/dev/null 2>&1; then
+            ./scripts/config --file out/.config -e KSU_SUSFS
+          else
+            echo "No CONFIG_KSU_SUSFS symbol found in this source tree - leaving SuSFS config untouched."
+          fi
+          # ZRAM is intentionally left exactly as a04s.config set it - not forced either way.
+          make "${ARGS[@]}" olddefconfig
+
+          echo "---- resulting config (key options) ----"
+          grep -E 'CONFIG_KSU=|CONFIG_KSU_SUSFS|SELINUX_DEVELOP|SECURITY_DEFEX|CONFIG_PROCA|CONFIG_FIVE|CONFIG_ZRAM|CONFIG_LOCALVERSION' out/.config || true
+          grep -q '^CONFIG_KSU=y' out/.config
+          ! grep -qE '^CONFIG_(SECURITY_DEFEX|PROCA|FIVE)=y' out/.config
+          grep -q '^# CONFIG_SECURITY_SELINUX_DEVELOP is not set' out/.config
+
+      - name: Build kernel Image
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          ARGS=(-C "$(pwd)" O="$(pwd)/out" ARCH=arm64 CROSS_COMPILE="$BUILD_CROSS_COMPILE" CC="$BUILD_CC")
+
+          set +e
+          make "${ARGS[@]}" -j4 Image >/tmp/build.log 2>&1
+          status=$?
+          set -e
+
+          if [ $status -ne 0 ]; then
+            echo "::warning::-j4 build failed, retrying with -j2"
+            set +e
+            make "${ARGS[@]}" -j2 Image >/tmp/build.log 2>&1
+            status=$?
+            set -e
+          fi
+
+          if [ $status -ne 0 ]; then
+            echo "=== FIRST REAL ERRORS ==="
+            grep -nE "(^|: )error:|Error [0-9]|undefined reference|multiple definition|ld\.lld:|FAILED" /tmp/build.log | head -n 40 || true
+            echo "=== LAST 60 LINES ==="
+            tail -n 60 /tmp/build.log || true
+            exit 1
+          fi
+
+          test -f out/arch/arm64/boot/Image
+
+      - name: Fetch magiskboot (official Magisk release, never dd/od manual unpack)
+        run: |
+          set -euo pipefail
+          mkdir -p tools_out
+          if [ -f kernel_src/tools/magiskboot ]; then
+            echo "Using magiskboot bundled in the kernel repo."
+            cp kernel_src/tools/magiskboot tools_out/magiskboot
+          else
+            echo "Fetching magiskboot from the latest topjohnwu/Magisk release..."
+            curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              "https://api.github.com/repos/topjohnwu/Magisk/releases/latest" -o /tmp/magisk_release.json
+            apk_url=$(python3 -c "
+          import json
+          d = json.load(open('/tmp/magisk_release.json', encoding='utf-8'))
+          a = [x for x in d.get('assets', []) if x.get('name','').endswith('.apk')]
+          assert a, 'no apk asset in latest Magisk release'
+          print(a[0]['browser_download_url'])
+          ")
+            curl -fsSL --retry 3 --retry-delay 2 "$apk_url" -o /tmp/Magisk.apk
+            unzip -p /tmp/Magisk.apk lib/arm64-v8a/libmagiskboot.so > tools_out/magiskboot
+          fi
+          chmod 755 tools_out/magiskboot
+          test -s tools_out/magiskboot
+
+      - name: Package TWRP flashable zip (keeps stock ramdisk via magiskboot)
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist/zip/META-INF/com/google/android dist/zip/tools
+          cp kernel_src/out/arch/arm64/boot/Image dist/Image
+          cp kernel_src/out/arch/arm64/boot/Image dist/zip/Image
+          cp tools_out/magiskboot dist/zip/tools/magiskboot
+
+          cat > dist/zip/META-INF/com/google/android/updater-script <<'EOF'
+          #
+          EOF
+
+          cat > dist/zip/META-INF/com/google/android/update-binary <<'SH'
+          #!/sbin/sh
+          OUTFD=$2
+          ZIP=$3
+          ui_print() { echo -e "ui_print $1\nui_print " > /proc/self/fd/$OUTFD; }
+          abort() { ui_print "$1"; ui_print "ABORTED. Nothing was written to the boot partition."; exit 1; }
+
+          BOOT_DST="/dev/block/by-name/boot"
+          WORK=/tmp/a047f_kernel_swap
+          BK_DIR=/sdcard/SM-A047F-Kernel-Backup
+          TS=$(date +%Y%m%d_%H%M%S 2>/dev/null || echo now)
+          BACKUP="$BK_DIR/boot_backup_${TS}.img"
+
+          ui_print "=========================================="
+          ui_print "  SM-A047F kernel swap (magiskboot, stock ramdisk kept)"
+          ui_print "=========================================="
+
+          [ -e "$BOOT_DST" ] || abort "ERROR: $BOOT_DST not found."
+          rm -rf "$WORK"; mkdir -p "$WORK" "$BK_DIR"
+
+          unzip -o "$ZIP" tools/magiskboot Image -d "$WORK" >/dev/null 2>&1
+          MAGISKBOOT="$WORK/tools/magiskboot"
+          [ -x "$MAGISKBOOT" ] || chmod 755 "$MAGISKBOOT" 2>/dev/null
+          [ -x "$MAGISKBOOT" ] || abort "ERROR: magiskboot missing or not executable inside this zip."
+          [ -f "$WORK/Image" ] || abort "ERROR: Image missing inside this zip."
+
+          ui_print "[1/4] Backing up current boot to $BACKUP ..."
+          dd if="$BOOT_DST" of="$BACKUP" bs=4M conv=fsync 2>/dev/null || abort "ERROR: backup write failed."
+          bksz=$(wc -c < "$BACKUP" 2>/dev/null)
+          [ "$bksz" -gt 1000000 ] 2>/dev/null || abort "ERROR: backup looks too small/corrupt ($bksz bytes)."
+          ui_print "    Backup OK ($bksz bytes)."
+
+          cd "$WORK"
+          ui_print "[2/4] Unpacking boot with magiskboot..."
+          ./tools/magiskboot unpack -h "$BACKUP"
+          if [ $? -ne 0 ] || [ ! -f kernel ]; then
+            abort "ERROR: magiskboot unpack failed. Stopping before any write."
+          fi
+
+          ui_print "[3/4] Swapping kernel, repacking (ramdisk/dtb untouched)..."
+          cp Image kernel
+          ./tools/magiskboot repack "$BACKUP" new-boot.img
+          if [ $? -ne 0 ] || [ ! -s new-boot.img ]; then
+            abort "ERROR: magiskboot repack failed or produced an empty image. Stopping before any write."
+          fi
+          newsz=$(wc -c < new-boot.img)
+          origsz=$(wc -c < "$BACKUP")
+          if [ "$newsz" -gt "$origsz" ]; then
+            abort "ERROR: repacked image ($newsz bytes) is larger than boot partition capacity ($origsz bytes). Stopping."
+          fi
+          ui_print "    Repack OK: $newsz bytes (capacity $origsz bytes)."
+
+          ui_print "[4/4] Writing new boot image..."
+          dd if=new-boot.img of="$BOOT_DST" bs=4M conv=fsync || abort "ERROR: write failed partway. Restore with: dd if=$BACKUP of=$BOOT_DST"
+          cp new-boot.img "$BK_DIR/boot_flashed_${TS}.img" 2>/dev/null
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            : > "$BK_DIR/SHA256SUMS_${TS}.txt"
+            for f in "$BACKUP" "$BK_DIR/boot_flashed_${TS}.img" "$WORK/Image"; do
+              sum=$(sha256sum "$f" 2>/dev/null | awk '{print $1}')
+              [ -n "$sum" ] && echo "$sum  $(basename "$f")" >> "$BK_DIR/SHA256SUMS_${TS}.txt"
+            done
+          fi
+
+          rm -rf "$WORK"
+          ui_print " "
+          ui_print "=========================================="
+          ui_print "  Original boot backed up at: $BACKUP"
+          ui_print "  Reboot when ready."
+          ui_print "=========================================="
+          exit 0
+          SH
+          chmod 755 dist/zip/META-INF/com/google/android/update-binary
+          sh -n dist/zip/META-INF/com/google/android/update-binary
+
+          ( cd dist/zip && zip -qr ../SM-A047F-TWRP-KeepRamdisk.zip META-INF tools Image )
+          ( cd dist && sha256sum SM-A047F-TWRP-KeepRamdisk.zip Image > SHA256SUMS.txt && cat SHA256SUMS.txt )
+
+      - name: Upload kernel + TWRP zip artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm-a047f-clean-kernel-susfs
+          path: |
+            dist/SM-A047F-TWRP-KeepRamdisk.zip
+            dist/Image
+            dist/SHA256SUMS.txt
+          retention-days: 7
+
+  fetch_manager:
+    needs: resolve_ksu
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    steps:
+      - name: Fetch KernelSU-Next Manager APK matching resolved tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf apk_out && mkdir -p apk_out
+          TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
+          REPO="${{ inputs.ksu_repo }}"
+          # Forks (e.g. pershoot/KernelSU-Next) often don't publish a normal
+          # GitHub Release for a plain branch ref like dev-susfs - their
+          # manager APK may only come from a separate CI workflow's build
+          # artifacts instead. This call is best-effort (continue-on-error
+          # is set on the job) and may legitimately find nothing for such refs.
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -H "Accept: application/vnd.github+json" \
+            -H "User-Agent: sm-a047f-ci" \
+            ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+            "https://api.github.com/repos/${REPO}/releases/tags/${TAG}" \
+            -o /tmp/ksu_release.json
+          python3 - <<'PY'
+          import json, urllib.request
+          data = json.load(open("/tmp/ksu_release.json", encoding="utf-8"))
+          assets = [a for a in data.get("assets", []) if a.get("name", "").endswith(".apk")]
+          assert assets, "No APK asset found for this tag"
+          preferred = [a for a in assets if "release" in a["name"].lower() and "debug" not in a["name"].lower()]
+          chosen = (preferred or assets)[0]
+          req = urllib.request.Request(chosen["browser_download_url"], headers={"User-Agent": "sm-a047f-ci"})
+          with urllib.request.urlopen(req, timeout=60) as resp, open(f"apk_out/{chosen['name']}", "wb") as out:
+              out.write(resp.read())
+          print("Downloaded:", chosen["name"])
+          PY
+          (cd apk_out && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload Manager APK matching this kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksu-next-manager-matching-tag
+          path: apk_out/*
+          retention-days: 7name: SM-A047F Clean Kernel (Keep SuSFS) + Manager
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Source kernel git URL (4.19.198 a04s)"
+        required: true
+        default: "https://github.com/dinhcuongtran580-creator/android_kernel_a047f_eur.git"
+      kernel_ref:
+        description: "Branch, tag, or commit"
+        required: true
+        default: "sus"
+      ksu_repo:
+        description: "KernelSU-Next repo as owner/name. Default is pershoot/KernelSU-Next (carries CONFIG_KSU_MANUAL_HOOK, avoids KPROBES - needed on Exynos 850 EL3 .text protection). NOTE: this fork's own maintainer has said it is not production-ready - use at your own risk. The upstream KernelSU-Next/KernelSU-Next repo's current Kconfig hard-requires KPROBES, which a04s.config explicitly disables."
+        required: true
+        default: "pershoot/KernelSU-Next"
+      ksu_ref:
+        description: "KernelSU-Next tag/branch/commit ('latest' only works against the official KernelSU-Next/KernelSU-Next repo). For the pershoot fork, dev-susfs is its SuSFS-integrated branch."
+        required: false
+        default: "dev-susfs"
+      susfs_patch_path:
+        description: "Relative path to an optional extra SuSFS patch inside the workspace"
+        required: false
+        default: ""
+      kbuild_user:
+        description: "Build user (avoid dirty local tags)"
+        required: true
+        default: "builder"
+      kbuild_host:
+        description: "Build host (avoid dirty local tags)"
+        required: true
+        default: "ci"
+
+permissions:
+  contents: read
+
+jobs:
+  resolve_ksu:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
+    steps:
+      - name: Resolve KernelSU-Next tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          REF="${{ inputs.ksu_ref }}"
+          REPO="${{ inputs.ksu_repo }}"
+          if [ "$REF" != "latest" ]; then
+            echo "tag_name=$REF" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$REPO" != "KernelSU-Next/KernelSU-Next" ]; then
+            echo "::error::ksu_ref=latest only resolves releases for the official KernelSU-Next/KernelSU-Next repo. For ksu_repo=$REPO, set ksu_ref explicitly to a branch/tag/commit (e.g. dev-susfs)."
+            exit 1
+          fi
+
+          if curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+              "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/latest" \
+              -o /tmp/latest.json 2>/tmp/latest_err.txt; then
+            TAG=$(python3 -c "import json;print(json.load(open('/tmp/latest.json'))['tag_name'])" 2>/dev/null || true)
+          fi
+
+          if [ -z "${TAG:-}" ]; then
+            echo "::warning::releases/latest failed or empty, falling back to /releases list"
+            curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+              "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases?per_page=10" \
+              -o /tmp/list.json
+            TAG=$(python3 -c "
+          import json
+          rels = json.load(open('/tmp/list.json'))
+          for r in rels:
+              if not r.get('prerelease') and not r.get('draft'):
+                  print(r['tag_name']); break
+          ")
+          fi
+
+          [ -n "$TAG" ] || { echo "::error::could not resolve a KernelSU-Next tag"; exit 1; }
+          echo "Resolved tag: $TAG"
+          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+
+  build_kernel:
+    needs: resolve_ksu
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates cpio curl flex \
+            git kmod libelf-dev libncurses5-dev libssl-dev lz4 openssl python3 tar unzip xz-utils zip
+
+      - name: Clone kernel source WITH its own bundled toolchain
+        run: |
+          set -euo pipefail
+          rm -rf kernel_src
+          git clone --branch "${{ inputs.kernel_ref }}" --recurse-submodules --shallow-submodules --depth=1 \
+            "${{ inputs.kernel_repo }}" kernel_src
+          git -C kernel_src status --porcelain
+          test -x kernel_src/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-gcc \
+            || { echo "::error::bundled gcc 4.9 toolchain missing at the expected path"; exit 1; }
+          test -x kernel_src/toolchain/clang/host/linux-x86/clang-r353983c/bin/clang \
+            || { echo "::error::bundled clang-r353983c toolchain missing at the expected path"; exit 1; }
+
+      - name: Survey hand-patched VFS hook points (before any cleanup)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          echo "---- files referencing ksu_hook.h or KernelSU-Next directly ----"
+          grep -rln 'ksu_hook\.h\|KernelSU-Next' --include='*.c' --include='*.h' . 2>/dev/null || echo "(none found)"
+          echo "---- context around each include ----"
+          grep -rn -B3 -A1 'ksu_hook\.h' --include='*.c' . 2>/dev/null || true
+
+      - name: Clean any previous manual KernelSU-Next integration
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          # Remove the old hand-wired integration (a plain clone into
+          # KernelSU-Next/ plus matching lines the kernel maintainer wrote by
+          # hand for one specific old version). Mixing that with the official
+          # setup.sh below would register CONFIG_KSU twice from two different
+          # driver directories - leave exactly one integration path in place.
+          rm -rf KernelSU-Next
+          sed -i '/KernelSU-Next/d' drivers/Kconfig 2>/dev/null || true
+          sed -i '/KernelSU-Next/d' drivers/Makefile 2>/dev/null || true
+          git status --porcelain drivers/Kconfig drivers/Makefile || true
+
+      - name: Integrate KernelSU-Next via its own official setup.sh
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
+          REPO="${{ inputs.ksu_repo }}"
+          # setup.sh hardcodes which repo it clones INSIDE the script itself
+          # (an OWNER/REPO variable near the top), so we must fetch the copy
+          # that lives inside the target fork/branch, not always the
+          # upstream one - otherwise it would silently integrate the wrong
+          # source regardless of ksu_repo.
+          curl -LSs "https://raw.githubusercontent.com/${REPO}/${TAG}/kernel/setup.sh" -o /tmp/ksu_setup.sh
+          grep -q 'OWNER=' /tmp/ksu_setup.sh || { echo "::error::could not fetch kernel/setup.sh from ${REPO}@${TAG} - check ksu_repo/ksu_ref are correct."; exit 1; }
+          echo "---- setup.sh OWNER/REPO it will clone from ----"
+          grep -E '^(OWNER|REPO)=' /tmp/ksu_setup.sh
+          bash /tmp/ksu_setup.sh "$TAG"
+          # setup.sh clones the full repo into KernelSU-Next/ at the tree root,
+          # then creates drivers/kernelsu as a relative symlink into its
+          # kernel/ subdirectory - that symlink, not a root-level "kernelsu"
+          # directory, is what to check for.
+          test -e drivers/kernelsu || { echo "::error::setup.sh did not create drivers/kernelsu. Aborting - nothing further will be built."; exit 1; }
+          grep -q 'kernelsu' drivers/Makefile || { echo "::error::setup.sh did not wire kernelsu/ into drivers/Makefile. Aborting."; exit 1; }
+          grep -q 'kernelsu' drivers/Kconfig || { echo "::error::setup.sh did not wire kernelsu/ into drivers/Kconfig. Aborting."; exit 1; }
+          echo "KernelSU Next ($TAG) integrated via official setup.sh:"
+          git -C KernelSU-Next rev-parse --short HEAD 2>/dev/null || true
+          echo "commit count: $(git -C KernelSU-Next rev-list --count HEAD 2>/dev/null || echo unknown)"
+
+          echo "---- KernelSU-Next Kconfig (this exact tag) ----"
+          cat KernelSU-Next/kernel/Kconfig
+          echo "---- hook-mode related options (grep) ----"
+          grep -B2 -A6 -iE 'hook|kprobe' KernelSU-Next/kernel/Kconfig || true
+
+      - name: Apply optional extra SuSFS patch (sus branch hooks are kept as-is)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          if [ -n "${{ inputs.susfs_patch_path }}" ]; then
+            test -f "../${{ inputs.susfs_patch_path }}" || { echo "::error::patch not found: ${{ inputs.susfs_patch_path }}"; exit 1; }
+            git apply --check "../${{ inputs.susfs_patch_path }}"
+            git apply "../${{ inputs.susfs_patch_path }}"
+            echo "Extra SuSFS patch applied."
+          else
+            echo "No extra patch given - keeping the sus branch's existing SuSFS hooks untouched."
+          fi
+
+      - name: Set up build environment
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          echo "RDIR=$(pwd)" >> "$GITHUB_ENV"
+          echo "ARCH=arm64" >> "$GITHUB_ENV"
+          echo "PLATFORM_VERSION=12" >> "$GITHUB_ENV"
+          echo "ANDROID_MAJOR_VERSION=s" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_USER=${{ inputs.kbuild_user }}" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_HOST=${{ inputs.kbuild_host }}" >> "$GITHUB_ENV"
+          echo "BUILD_CROSS_COMPILE=$(pwd)/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-" >> "$GITHUB_ENV"
+          echo "BUILD_CC=$(pwd)/toolchain/clang/host/linux-x86/clang-r353983c/bin/clang" >> "$GITHUB_ENV"
+
+      - name: Configure (the repo's own 3 config fragments)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          mkdir -p out
+          echo -e "CONFIG_LOCALVERSION_AUTO=n\nCONFIG_LOCALVERSION=\"-${KBUILD_BUILD_USER}\"\n" > arch/arm64/configs/version.config
+          ARGS=(-C "$(pwd)" O="$(pwd)/out" ARCH=arm64 CROSS_COMPILE="$BUILD_CROSS_COMPILE" CC="$BUILD_CC")
+
+          make "${ARGS[@]}" exynos850-a04sxx_defconfig a04s.config version.config
+
+          ./scripts/config --file out/.config \
+            -d SECURITY_SELINUX_DEVELOP -d SECURITY_DEFEX -d PROCA -d FIVE -e KSU
+          if grep -rl 'KSU_SUSFS' --include='Kconfig*' . >/dev/null 2>&1; then
+            ./scripts/config --file out/.config -e KSU_SUSFS
+          else
+            echo "No CONFIG_KSU_SUSFS symbol found in this source tree - leaving SuSFS config untouched."
+          fi
+          # ZRAM is intentionally left exactly as a04s.config set it - not forced either way.
+          make "${ARGS[@]}" olddefconfig
+
+          echo "---- resulting config (key options) ----"
+          grep -E 'CONFIG_KSU=|CONFIG_KSU_SUSFS|SELINUX_DEVELOP|SECURITY_DEFEX|CONFIG_PROCA|CONFIG_FIVE|CONFIG_ZRAM|CONFIG_LOCALVERSION' out/.config || true
+          grep -q '^CONFIG_KSU=y' out/.config
+          ! grep -qE '^CONFIG_(SECURITY_DEFEX|PROCA|FIVE)=y' out/.config
+          grep -q '^# CONFIG_SECURITY_SELINUX_DEVELOP is not set' out/.config
+
+      - name: Build kernel Image
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          ARGS=(-C "$(pwd)" O="$(pwd)/out" ARCH=arm64 CROSS_COMPILE="$BUILD_CROSS_COMPILE" CC="$BUILD_CC")
+
+          set +e
+          make "${ARGS[@]}" -j4 Image >/tmp/build.log 2>&1
+          status=$?
+          set -e
+
+          if [ $status -ne 0 ]; then
+            echo "::warning::-j4 build failed, retrying with -j2"
+            set +e
+            make "${ARGS[@]}" -j2 Image >/tmp/build.log 2>&1
+            status=$?
+            set -e
+          fi
+
+          if [ $status -ne 0 ]; then
+            echo "=== FIRST REAL ERRORS ==="
+            grep -nE "(^|: )error:|Error [0-9]|undefined reference|multiple definition|ld\.lld:|FAILED" /tmp/build.log | head -n 40 || true
+            echo "=== LAST 60 LINES ==="
+            tail -n 60 /tmp/build.log || true
+            exit 1
+          fi
+
+          test -f out/arch/arm64/boot/Image
+
+      - name: Fetch magiskboot (official Magisk release, never dd/od manual unpack)
+        run: |
+          set -euo pipefail
+          mkdir -p tools_out
+          if [ -f kernel_src/tools/magiskboot ]; then
+            echo "Using magiskboot bundled in the kernel repo."
+            cp kernel_src/tools/magiskboot tools_out/magiskboot
+          else
+            echo "Fetching magiskboot from the latest topjohnwu/Magisk release..."
+            curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              "https://api.github.com/repos/topjohnwu/Magisk/releases/latest" -o /tmp/magisk_release.json
+            apk_url=$(python3 -c "
+          import json
+          d = json.load(open('/tmp/magisk_release.json', encoding='utf-8'))
+          a = [x for x in d.get('assets', []) if x.get('name','').endswith('.apk')]
+          assert a, 'no apk asset in latest Magisk release'
+          print(a[0]['browser_download_url'])
+          ")
+            curl -fsSL --retry 3 --retry-delay 2 "$apk_url" -o /tmp/Magisk.apk
+            unzip -p /tmp/Magisk.apk lib/arm64-v8a/libmagiskboot.so > tools_out/magiskboot
+          fi
+          chmod 755 tools_out/magiskboot
+          test -s tools_out/magiskboot
+
+      - name: Package TWRP flashable zip (keeps stock ramdisk via magiskboot)
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist/zip/META-INF/com/google/android dist/zip/tools
+          cp kernel_src/out/arch/arm64/boot/Image dist/Image
+          cp kernel_src/out/arch/arm64/boot/Image dist/zip/Image
+          cp tools_out/magiskboot dist/zip/tools/magiskboot
+
+          cat > dist/zip/META-INF/com/google/android/updater-script <<'EOF'
+          #
+          EOF
+
+          cat > dist/zip/META-INF/com/google/android/update-binary <<'SH'
+          #!/sbin/sh
+          OUTFD=$2
+          ZIP=$3
+          ui_print() { echo -e "ui_print $1\nui_print " > /proc/self/fd/$OUTFD; }
+          abort() { ui_print "$1"; ui_print "ABORTED. Nothing was written to the boot partition."; exit 1; }
+
+          BOOT_DST="/dev/block/by-name/boot"
+          WORK=/tmp/a047f_kernel_swap
+          BK_DIR=/sdcard/SM-A047F-Kernel-Backup
+          TS=$(date +%Y%m%d_%H%M%S 2>/dev/null || echo now)
+          BACKUP="$BK_DIR/boot_backup_${TS}.img"
+
+          ui_print "=========================================="
+          ui_print "  SM-A047F kernel swap (magiskboot, stock ramdisk kept)"
+          ui_print "=========================================="
+
+          [ -e "$BOOT_DST" ] || abort "ERROR: $BOOT_DST not found."
+          rm -rf "$WORK"; mkdir -p "$WORK" "$BK_DIR"
+
+          unzip -o "$ZIP" tools/magiskboot Image -d "$WORK" >/dev/null 2>&1
+          MAGISKBOOT="$WORK/tools/magiskboot"
+          [ -x "$MAGISKBOOT" ] || chmod 755 "$MAGISKBOOT" 2>/dev/null
+          [ -x "$MAGISKBOOT" ] || abort "ERROR: magiskboot missing or not executable inside this zip."
+          [ -f "$WORK/Image" ] || abort "ERROR: Image missing inside this zip."
+
+          ui_print "[1/4] Backing up current boot to $BACKUP ..."
+          dd if="$BOOT_DST" of="$BACKUP" bs=4M conv=fsync 2>/dev/null || abort "ERROR: backup write failed."
+          bksz=$(wc -c < "$BACKUP" 2>/dev/null)
+          [ "$bksz" -gt 1000000 ] 2>/dev/null || abort "ERROR: backup looks too small/corrupt ($bksz bytes)."
+          ui_print "    Backup OK ($bksz bytes)."
+
+          cd "$WORK"
+          ui_print "[2/4] Unpacking boot with magiskboot..."
+          ./tools/magiskboot unpack -h "$BACKUP"
+          if [ $? -ne 0 ] || [ ! -f kernel ]; then
+            abort "ERROR: magiskboot unpack failed. Stopping before any write."
+          fi
+
+          ui_print "[3/4] Swapping kernel, repacking (ramdisk/dtb untouched)..."
+          cp Image kernel
+          ./tools/magiskboot repack "$BACKUP" new-boot.img
+          if [ $? -ne 0 ] || [ ! -s new-boot.img ]; then
+            abort "ERROR: magiskboot repack failed or produced an empty image. Stopping before any write."
+          fi
+          newsz=$(wc -c < new-boot.img)
+          origsz=$(wc -c < "$BACKUP")
+          if [ "$newsz" -gt "$origsz" ]; then
+            abort "ERROR: repacked image ($newsz bytes) is larger than boot partition capacity ($origsz bytes). Stopping."
+          fi
+          ui_print "    Repack OK: $newsz bytes (capacity $origsz bytes)."
+
+          ui_print "[4/4] Writing new boot image..."
+          dd if=new-boot.img of="$BOOT_DST" bs=4M conv=fsync || abort "ERROR: write failed partway. Restore with: dd if=$BACKUP of=$BOOT_DST"
+          cp new-boot.img "$BK_DIR/boot_flashed_${TS}.img" 2>/dev/null
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            : > "$BK_DIR/SHA256SUMS_${TS}.txt"
+            for f in "$BACKUP" "$BK_DIR/boot_flashed_${TS}.img" "$WORK/Image"; do
+              sum=$(sha256sum "$f" 2>/dev/null | awk '{print $1}')
+              [ -n "$sum" ] && echo "$sum  $(basename "$f")" >> "$BK_DIR/SHA256SUMS_${TS}.txt"
+            done
+          fi
+
+          rm -rf "$WORK"
+          ui_print " "
+          ui_print "=========================================="
+          ui_print "  Original boot backed up at: $BACKUP"
+          ui_print "  Reboot when ready."
+          ui_print "=========================================="
+          exit 0
+          SH
+          chmod 755 dist/zip/META-INF/com/google/android/update-binary
+          sh -n dist/zip/META-INF/com/google/android/update-binary
+
+          ( cd dist/zip && zip -qr ../SM-A047F-TWRP-KeepRamdisk.zip META-INF tools Image )
+          ( cd dist && sha256sum SM-A047F-TWRP-KeepRamdisk.zip Image > SHA256SUMS.txt && cat SHA256SUMS.txt )
+
+      - name: Upload kernel + TWRP zip artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm-a047f-clean-kernel-susfs
+          path: |
+            dist/SM-A047F-TWRP-KeepRamdisk.zip
+            dist/Image
+            dist/SHA256SUMS.txt
+          retention-days: 7
+
+  fetch_manager:
+    needs: resolve_ksu
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    steps:
+      - name: Fetch KernelSU-Next Manager APK matching resolved tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf apk_out && mkdir -p apk_out
+          TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
+          REPO="${{ inputs.ksu_repo }}"
+          # Forks (e.g. pershoot/KernelSU-Next) often don't publish a normal
+          # GitHub Release for a plain branch ref like dev-susfs - their
+          # manager APK may only come from a separate CI workflow's build
+          # artifacts instead. This call is best-effort (continue-on-error
+          # is set on the job) and may legitimately find nothing for such refs.
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -H "Accept: application/vnd.github+json" \
+            -H "User-Agent: sm-a047f-ci" \
+            ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+            "https://api.github.com/repos/${REPO}/releases/tags/${TAG}" \
+            -o /tmp/ksu_release.json
+          python3 - <<'PY'
+          import json, urllib.request
+          data = json.load(open("/tmp/ksu_release.json", encoding="utf-8"))
+          assets = [a for a in data.get("assets", []) if a.get("name", "").endswith(".apk")]
+          assert assets, "No APK asset found for this tag"
+          preferred = [a for a in assets if "release" in a["name"].lower() and "debug" not in a["name"].lower()]
+          chosen = (preferred or assets)[0]
+          req = urllib.request.Request(chosen["browser_download_url"], headers={"User-Agent": "sm-a047f-ci"})
+          with urllib.request.urlopen(req, timeout=60) as resp, open(f"apk_out/{chosen['name']}", "wb") as out:
+              out.write(resp.read())
+          print("Downloaded:", chosen["name"])
+          PY
+          (cd apk_out && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload Manager APK matching this kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksu-next-manager-matching-tag
+          path: apk_out/*
+          retention-days: 7name: SM-A047F Clean Kernel (Keep SuSFS) + Manager
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Source kernel git URL (4.19.198 a04s)"
+        required: true
+        default: "https://github.com/dinhcuongtran580-creator/android_kernel_a047f_eur.git"
+      kernel_ref:
+        description: "Branch, tag, or commit"
+        required: true
+        default: "sus"
+      ksu_repo:
+        description: "KernelSU-Next repo as owner/name. Default is pershoot/KernelSU-Next (carries CONFIG_KSU_MANUAL_HOOK, avoids KPROBES - needed on Exynos 850 EL3 .text protection). NOTE: this fork's own maintainer has said it is not production-ready - use at your own risk. The upstream KernelSU-Next/KernelSU-Next repo's current Kconfig hard-requires KPROBES, which a04s.config explicitly disables."
+        required: true
+        default: "pershoot/KernelSU-Next"
+      ksu_ref:
+        description: "KernelSU-Next tag/branch/commit ('latest' only works against the official KernelSU-Next/KernelSU-Next repo). For the pershoot fork, dev-susfs is its SuSFS-integrated branch."
+        required: false
+        default: "dev-susfs"
+      susfs_patch_path:
+        description: "Relative path to an optional extra SuSFS patch inside the workspace"
+        required: false
+        default: ""
+      kbuild_user:
+        description: "Build user (avoid dirty local tags)"
+        required: true
+        default: "builder"
+      kbuild_host:
+        description: "Build host (avoid dirty local tags)"
+        required: true
+        default: "ci"
+
+permissions:
+  contents: read
+
+jobs:
+  resolve_ksu:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
+    steps:
+      - name: Resolve KernelSU-Next tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          REF="${{ inputs.ksu_ref }}"
+          REPO="${{ inputs.ksu_repo }}"
+          if [ "$REF" != "latest" ]; then
+            echo "tag_name=$REF" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$REPO" != "KernelSU-Next/KernelSU-Next" ]; then
+            echo "::error::ksu_ref=latest only resolves releases for the official KernelSU-Next/KernelSU-Next repo. For ksu_repo=$REPO, set ksu_ref explicitly to a branch/tag/commit (e.g. dev-susfs)."
+            exit 1
+          fi
+
+          if curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+              "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/latest" \
+              -o /tmp/latest.json 2>/tmp/latest_err.txt; then
+            TAG=$(python3 -c "import json;print(json.load(open('/tmp/latest.json'))['tag_name'])" 2>/dev/null || true)
+          fi
+
+          if [ -z "${TAG:-}" ]; then
+            echo "::warning::releases/latest failed or empty, falling back to /releases list"
+            curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+              "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases?per_page=10" \
+              -o /tmp/list.json
+            TAG=$(python3 -c "
+          import json
+          rels = json.load(open('/tmp/list.json'))
+          for r in rels:
+              if not r.get('prerelease') and not r.get('draft'):
+                  print(r['tag_name']); break
+          ")
+          fi
+
+          [ -n "$TAG" ] || { echo "::error::could not resolve a KernelSU-Next tag"; exit 1; }
+          echo "Resolved tag: $TAG"
+          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+
+  build_kernel:
+    needs: resolve_ksu
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates cpio curl flex \
+            git kmod libelf-dev libncurses5-dev libssl-dev lz4 openssl python3 tar unzip xz-utils zip
+
+      - name: Clone kernel source WITH its own bundled toolchain
+        run: |
+          set -euo pipefail
+          rm -rf kernel_src
+          git clone --branch "${{ inputs.kernel_ref }}" --recurse-submodules --shallow-submodules --depth=1 \
+            "${{ inputs.kernel_repo }}" kernel_src
+          git -C kernel_src status --porcelain
+          test -x kernel_src/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-gcc \
+            || { echo "::error::bundled gcc 4.9 toolchain missing at the expected path"; exit 1; }
+          test -x kernel_src/toolchain/clang/host/linux-x86/clang-r353983c/bin/clang \
+            || { echo "::error::bundled clang-r353983c toolchain missing at the expected path"; exit 1; }
+
+      - name: Survey hand-patched VFS hook points (before any cleanup)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          echo "---- files referencing ksu_hook.h or KernelSU-Next directly ----"
+          grep -rln 'ksu_hook\.h\|KernelSU-Next' --include='*.c' --include='*.h' . 2>/dev/null || echo "(none found)"
+          echo "---- context around each include ----"
+          grep -rn -B3 -A1 'ksu_hook\.h' --include='*.c' . 2>/dev/null || true
+
+      - name: Clean any previous manual KernelSU-Next integration
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          # Remove the old hand-wired integration (a plain clone into
+          # KernelSU-Next/ plus matching lines the kernel maintainer wrote by
+          # hand for one specific old version). Mixing that with the official
+          # setup.sh below would register CONFIG_KSU twice from two different
+          # driver directories - leave exactly one integration path in place.
+          rm -rf KernelSU-Next
+          sed -i '/KernelSU-Next/d' drivers/Kconfig 2>/dev/null || true
+          sed -i '/KernelSU-Next/d' drivers/Makefile 2>/dev/null || true
+          git status --porcelain drivers/Kconfig drivers/Makefile || true
+
+      - name: Integrate KernelSU-Next via its own official setup.sh
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
+          REPO="${{ inputs.ksu_repo }}"
+          # setup.sh hardcodes which repo it clones INSIDE the script itself
+          # (an OWNER/REPO variable near the top), so we must fetch the copy
+          # that lives inside the target fork/branch, not always the
+          # upstream one - otherwise it would silently integrate the wrong
+          # source regardless of ksu_repo.
+          curl -LSs "https://raw.githubusercontent.com/${REPO}/${TAG}/kernel/setup.sh" -o /tmp/ksu_setup.sh
+          grep -q 'OWNER=' /tmp/ksu_setup.sh || { echo "::error::could not fetch kernel/setup.sh from ${REPO}@${TAG} - check ksu_repo/ksu_ref are correct."; exit 1; }
+          echo "---- setup.sh OWNER/REPO it will clone from ----"
+          grep -E '^(OWNER|REPO)=' /tmp/ksu_setup.sh
+          bash /tmp/ksu_setup.sh "$TAG"
+          # setup.sh clones the full repo into KernelSU-Next/ at the tree root,
+          # then creates drivers/kernelsu as a relative symlink into its
+          # kernel/ subdirectory - that symlink, not a root-level "kernelsu"
+          # directory, is what to check for.
+          test -e drivers/kernelsu || { echo "::error::setup.sh did not create drivers/kernelsu. Aborting - nothing further will be built."; exit 1; }
+          grep -q 'kernelsu' drivers/Makefile || { echo "::error::setup.sh did not wire kernelsu/ into drivers/Makefile. Aborting."; exit 1; }
+          grep -q 'kernelsu' drivers/Kconfig || { echo "::error::setup.sh did not wire kernelsu/ into drivers/Kconfig. Aborting."; exit 1; }
+          echo "KernelSU Next ($TAG) integrated via official setup.sh:"
+          git -C KernelSU-Next rev-parse --short HEAD 2>/dev/null || true
+          echo "commit count: $(git -C KernelSU-Next rev-list --count HEAD 2>/dev/null || echo unknown)"
+
+          echo "---- KernelSU-Next Kconfig (this exact tag) ----"
+          cat KernelSU-Next/kernel/Kconfig
+          echo "---- hook-mode related options (grep) ----"
+          grep -B2 -A6 -iE 'hook|kprobe' KernelSU-Next/kernel/Kconfig || true
+
+      - name: Apply optional extra SuSFS patch (sus branch hooks are kept as-is)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          if [ -n "${{ inputs.susfs_patch_path }}" ]; then
+            test -f "../${{ inputs.susfs_patch_path }}" || { echo "::error::patch not found: ${{ inputs.susfs_patch_path }}"; exit 1; }
+            git apply --check "../${{ inputs.susfs_patch_path }}"
+            git apply "../${{ inputs.susfs_patch_path }}"
+            echo "Extra SuSFS patch applied."
+          else
+            echo "No extra patch given - keeping the sus branch's existing SuSFS hooks untouched."
+          fi
+
+      - name: Set up build environment
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          echo "RDIR=$(pwd)" >> "$GITHUB_ENV"
+          echo "ARCH=arm64" >> "$GITHUB_ENV"
+          echo "PLATFORM_VERSION=12" >> "$GITHUB_ENV"
+          echo "ANDROID_MAJOR_VERSION=s" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_USER=${{ inputs.kbuild_user }}" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_HOST=${{ inputs.kbuild_host }}" >> "$GITHUB_ENV"
+          echo "BUILD_CROSS_COMPILE=$(pwd)/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-" >> "$GITHUB_ENV"
+          echo "BUILD_CC=$(pwd)/toolchain/clang/host/linux-x86/clang-r353983c/bin/clang" >> "$GITHUB_ENV"
+
+      - name: Configure (the repo's own 3 config fragments)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          mkdir -p out
+          echo -e "CONFIG_LOCALVERSION_AUTO=n\nCONFIG_LOCALVERSION=\"-${KBUILD_BUILD_USER}\"\n" > arch/arm64/configs/version.config
+          ARGS=(-C "$(pwd)" O="$(pwd)/out" ARCH=arm64 CROSS_COMPILE="$BUILD_CROSS_COMPILE" CC="$BUILD_CC")
+
+          make "${ARGS[@]}" exynos850-a04sxx_defconfig a04s.config version.config
+
+          ./scripts/config --file out/.config \
+            -d SECURITY_SELINUX_DEVELOP -d SECURITY_DEFEX -d PROCA -d FIVE -e KSU
+          if grep -rl 'KSU_SUSFS' --include='Kconfig*' . >/dev/null 2>&1; then
+            ./scripts/config --file out/.config -e KSU_SUSFS
+          else
+            echo "No CONFIG_KSU_SUSFS symbol found in this source tree - leaving SuSFS config untouched."
+          fi
+          # ZRAM is intentionally left exactly as a04s.config set it - not forced either way.
+          make "${ARGS[@]}" olddefconfig
+
+          echo "---- resulting config (key options) ----"
+          grep -E 'CONFIG_KSU=|CONFIG_KSU_SUSFS|SELINUX_DEVELOP|SECURITY_DEFEX|CONFIG_PROCA|CONFIG_FIVE|CONFIG_ZRAM|CONFIG_LOCALVERSION' out/.config || true
+          grep -q '^CONFIG_KSU=y' out/.config
+          ! grep -qE '^CONFIG_(SECURITY_DEFEX|PROCA|FIVE)=y' out/.config
+          grep -q '^# CONFIG_SECURITY_SELINUX_DEVELOP is not set' out/.config
+
+      - name: Build kernel Image
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          ARGS=(-C "$(pwd)" O="$(pwd)/out" ARCH=arm64 CROSS_COMPILE="$BUILD_CROSS_COMPILE" CC="$BUILD_CC")
+
+          set +e
+          make "${ARGS[@]}" -j4 Image >/tmp/build.log 2>&1
+          status=$?
+          set -e
+
+          if [ $status -ne 0 ]; then
+            echo "::warning::-j4 build failed, retrying with -j2"
+            set +e
+            make "${ARGS[@]}" -j2 Image >/tmp/build.log 2>&1
+            status=$?
+            set -e
+          fi
+
+          if [ $status -ne 0 ]; then
+            echo "=== FIRST REAL ERRORS ==="
+            grep -nE "(^|: )error:|Error [0-9]|undefined reference|multiple definition|ld\.lld:|FAILED" /tmp/build.log | head -n 40 || true
+            echo "=== LAST 60 LINES ==="
+            tail -n 60 /tmp/build.log || true
+            exit 1
+          fi
+
+          test -f out/arch/arm64/boot/Image
+
+      - name: Fetch magiskboot (official Magisk release, never dd/od manual unpack)
+        run: |
+          set -euo pipefail
+          mkdir -p tools_out
+          if [ -f kernel_src/tools/magiskboot ]; then
+            echo "Using magiskboot bundled in the kernel repo."
+            cp kernel_src/tools/magiskboot tools_out/magiskboot
+          else
+            echo "Fetching magiskboot from the latest topjohnwu/Magisk release..."
+            curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              "https://api.github.com/repos/topjohnwu/Magisk/releases/latest" -o /tmp/magisk_release.json
+            apk_url=$(python3 -c "
+          import json
+          d = json.load(open('/tmp/magisk_release.json', encoding='utf-8'))
+          a = [x for x in d.get('assets', []) if x.get('name','').endswith('.apk')]
+          assert a, 'no apk asset in latest Magisk release'
+          print(a[0]['browser_download_url'])
+          ")
+            curl -fsSL --retry 3 --retry-delay 2 "$apk_url" -o /tmp/Magisk.apk
+            unzip -p /tmp/Magisk.apk lib/arm64-v8a/libmagiskboot.so > tools_out/magiskboot
+          fi
+          chmod 755 tools_out/magiskboot
+          test -s tools_out/magiskboot
+
+      - name: Package TWRP flashable zip (keeps stock ramdisk via magiskboot)
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist/zip/META-INF/com/google/android dist/zip/tools
+          cp kernel_src/out/arch/arm64/boot/Image dist/Image
+          cp kernel_src/out/arch/arm64/boot/Image dist/zip/Image
+          cp tools_out/magiskboot dist/zip/tools/magiskboot
+
+          cat > dist/zip/META-INF/com/google/android/updater-script <<'EOF'
+          #
+          EOF
+
+          cat > dist/zip/META-INF/com/google/android/update-binary <<'SH'
+          #!/sbin/sh
+          OUTFD=$2
+          ZIP=$3
+          ui_print() { echo -e "ui_print $1\nui_print " > /proc/self/fd/$OUTFD; }
+          abort() { ui_print "$1"; ui_print "ABORTED. Nothing was written to the boot partition."; exit 1; }
+
+          BOOT_DST="/dev/block/by-name/boot"
+          WORK=/tmp/a047f_kernel_swap
+          BK_DIR=/sdcard/SM-A047F-Kernel-Backup
+          TS=$(date +%Y%m%d_%H%M%S 2>/dev/null || echo now)
+          BACKUP="$BK_DIR/boot_backup_${TS}.img"
+
+          ui_print "=========================================="
+          ui_print "  SM-A047F kernel swap (magiskboot, stock ramdisk kept)"
+          ui_print "=========================================="
+
+          [ -e "$BOOT_DST" ] || abort "ERROR: $BOOT_DST not found."
+          rm -rf "$WORK"; mkdir -p "$WORK" "$BK_DIR"
+
+          unzip -o "$ZIP" tools/magiskboot Image -d "$WORK" >/dev/null 2>&1
+          MAGISKBOOT="$WORK/tools/magiskboot"
+          [ -x "$MAGISKBOOT" ] || chmod 755 "$MAGISKBOOT" 2>/dev/null
+          [ -x "$MAGISKBOOT" ] || abort "ERROR: magiskboot missing or not executable inside this zip."
+          [ -f "$WORK/Image" ] || abort "ERROR: Image missing inside this zip."
+
+          ui_print "[1/4] Backing up current boot to $BACKUP ..."
+          dd if="$BOOT_DST" of="$BACKUP" bs=4M conv=fsync 2>/dev/null || abort "ERROR: backup write failed."
+          bksz=$(wc -c < "$BACKUP" 2>/dev/null)
+          [ "$bksz" -gt 1000000 ] 2>/dev/null || abort "ERROR: backup looks too small/corrupt ($bksz bytes)."
+          ui_print "    Backup OK ($bksz bytes)."
+
+          cd "$WORK"
+          ui_print "[2/4] Unpacking boot with magiskboot..."
+          ./tools/magiskboot unpack -h "$BACKUP"
+          if [ $? -ne 0 ] || [ ! -f kernel ]; then
+            abort "ERROR: magiskboot unpack failed. Stopping before any write."
+          fi
+
+          ui_print "[3/4] Swapping kernel, repacking (ramdisk/dtb untouched)..."
+          cp Image kernel
+          ./tools/magiskboot repack "$BACKUP" new-boot.img
+          if [ $? -ne 0 ] || [ ! -s new-boot.img ]; then
+            abort "ERROR: magiskboot repack failed or produced an empty image. Stopping before any write."
+          fi
+          newsz=$(wc -c < new-boot.img)
+          origsz=$(wc -c < "$BACKUP")
+          if [ "$newsz" -gt "$origsz" ]; then
+            abort "ERROR: repacked image ($newsz bytes) is larger than boot partition capacity ($origsz bytes). Stopping."
+          fi
+          ui_print "    Repack OK: $newsz bytes (capacity $origsz bytes)."
+
+          ui_print "[4/4] Writing new boot image..."
+          dd if=new-boot.img of="$BOOT_DST" bs=4M conv=fsync || abort "ERROR: write failed partway. Restore with: dd if=$BACKUP of=$BOOT_DST"
+          cp new-boot.img "$BK_DIR/boot_flashed_${TS}.img" 2>/dev/null
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            : > "$BK_DIR/SHA256SUMS_${TS}.txt"
+            for f in "$BACKUP" "$BK_DIR/boot_flashed_${TS}.img" "$WORK/Image"; do
+              sum=$(sha256sum "$f" 2>/dev/null | awk '{print $1}')
+              [ -n "$sum" ] && echo "$sum  $(basename "$f")" >> "$BK_DIR/SHA256SUMS_${TS}.txt"
+            done
+          fi
+
+          rm -rf "$WORK"
+          ui_print " "
+          ui_print "=========================================="
+          ui_print "  Original boot backed up at: $BACKUP"
+          ui_print "  Reboot when ready."
+          ui_print "=========================================="
+          exit 0
+          SH
+          chmod 755 dist/zip/META-INF/com/google/android/update-binary
+          sh -n dist/zip/META-INF/com/google/android/update-binary
+
+          ( cd dist/zip && zip -qr ../SM-A047F-TWRP-KeepRamdisk.zip META-INF tools Image )
+          ( cd dist && sha256sum SM-A047F-TWRP-KeepRamdisk.zip Image > SHA256SUMS.txt && cat SHA256SUMS.txt )
+
+      - name: Upload kernel + TWRP zip artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm-a047f-clean-kernel-susfs
+          path: |
+            dist/SM-A047F-TWRP-KeepRamdisk.zip
+            dist/Image
+            dist/SHA256SUMS.txt
+          retention-days: 7
+
+  fetch_manager:
+    needs: resolve_ksu
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    steps:
+      - name: Fetch KernelSU-Next Manager APK matching resolved tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf apk_out && mkdir -p apk_out
+          TAG="${{ needs.resolve_ksu.outputs.tag_name }}"
+          REPO="${{ inputs.ksu_repo }}"
+          # Forks (e.g. pershoot/KernelSU-Next) often don't publish a normal
+          # GitHub Release for a plain branch ref like dev-susfs - their
+          # manager APK may only come from a separate CI workflow's build
+          # artifacts instead. This call is best-effort (continue-on-error
+          # is set on the job) and may legitimately find nothing for such refs.
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -H "Accept: application/vnd.github+json" \
+            -H "User-Agent: sm-a047f-ci" \
+            ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+            "https://api.github.com/repos/${REPO}/releases/tags/${TAG}" \
+            -o /tmp/ksu_release.json
+          python3 - <<'PY'
+          import json, urllib.request
+          data = json.load(open("/tmp/ksu_release.json", encoding="utf-8"))
+          assets = [a for a in data.get("assets", []) if a.get("name", "").endswith(".apk")]
+          assert assets, "No APK asset found for this tag"
+          preferred = [a for a in assets if "release" in a["name"].lower() and "debug" not in a["name"].lower()]
+          chosen = (preferred or assets)[0]
+          req = urllib.request.Request(chosen["browser_download_url"], headers={"User-Agent": "sm-a047f-ci"})
+          with urllib.request.urlopen(req, timeout=60) as resp, open(f"apk_out/{chosen['name']}", "wb") as out:
+              out.write(resp.read())
+          print("Downloaded:", chosen["name"])
+          PY
+          (cd apk_out && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload Manager APK matching this kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksu-next-manager-matching-tag
+          path: apk_out/*
+          retention-days: 7name: SM-A047F Clean Kernel (Keep SuSFS) + Manager
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Source kernel git URL (4.19.198 a04s)"
+        required: true
+        default: "https://github.com/dinhcuongtran580-creator/android_kernel_a047f_eur.git"
+      kernel_ref:
+        description: "Branch, tag, or commit"
+        required: true
+        default: "sus"
+      ksu_repo:
+        description: "KernelSU-Next repo as owner/name. Default is pershoot/KernelSU-Next (carries CONFIG_KSU_MANUAL_HOOK, avoids KPROBES - needed on Exynos 850 EL3 .text protection). NOTE: this fork's own maintainer has said it is not production-ready - use at your own risk. The upstream KernelSU-Next/KernelSU-Next repo's current Kconfig hard-requires KPROBES, which a04s.config explicitly disables."
+        required: true
+        default: "pershoot/KernelSU-Next"
+      ksu_ref:
+        description: "KernelSU-Next tag/branch/commit ('latest' only works against the official KernelSU-Next/KernelSU-Next repo). For the pershoot fork, dev-susfs is its SuSFS-integrated branch."
+        required: false
+        default: "dev-susfs"
+      susfs_patch_path:
+        description: "Relative path to an optional extra SuSFS patch inside the workspace"
+        required: false
+        default: ""
+      kbuild_user:
+        description: "Build user (avoid dirty local tags)"
+        required: true
+        default: "builder"
+      kbuild_host:
+        description: "Build host (avoid dirty local tags)"
+        required: true
+        default: "ci"
+
+permissions:
+  contents: read
+
+jobs:
+  resolve_ksu:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
+    steps:
+      - name: Resolve KernelSU-Next tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          REF="${{ inputs.ksu_ref }}"
+          REPO="${{ inputs.ksu_repo }}"
+          if [ "$REF" != "latest" ]; then
+            echo "tag_name=$REF" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$REPO" != "KernelSU-Next/KernelSU-Next" ]; then
+            echo "::error::ksu_ref=latest only resolves releases for the official KernelSU-Next/KernelSU-Next repo. For ksu_repo=$REPO, set ksu_ref explicitly to a branch/tag/commit (e.g. dev-susfs)."
+            exit 1
+          fi
+
+          if curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+              "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/latest" \
+              -o /tmp/latest.json 2>/tmp/latest_err.txt; then
+            TAG=$(python3 -c "import json;print(json.load(open('/tmp/latest.json'))['tag_name'])" 2>/dev/null || true)
+          fi
+
+          if [ -z "${TAG:-}" ]; then
+            echo "::warning::releases/latest failed or empty, falling back to /releases list"
+            curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" -H "User-Agent: sm-a047f-ci" \
+              ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+              "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases?per_page=10" \
+              -o /tmp/list.json
+            TAG=$(python3 -c "
+          import json
+          rels = json.load(open('/tmp/list.json'))
+          for r in rels:
+              if not r.get('prerelease') and not r.get('draft'):
+                  print(r['tag_name']); break
+          ")
+          fi
+
+          [ -n "$TAG" ] || { echo "::error::could not resolve a KernelSU-Next tag"; exit 1; }
+          echo "Resolved tag: $TAG"
+          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+
+  build_kernel:
+    needs: resolve_ksu
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates cpio curl flex \
+            git kmod libelf-dev libncurses5-dev libssl-dev lz4 openssl python3 tar unzip xz-utils zip
+
+      - name: Clone kernel source WITH its own bundled toolchain
+        run: |
+          set -euo pipefail
+          rm -rf kernel_src
+          git clone --branch "${{ inputs.kernel_ref }}" --recurse-submodules --shallow-submodules --depth=1 \
+            "${{ inputs.kernel_repo }}" kernel_src
+          git -C kernel_src status --porcelain
+          test -x kernel_src/toolchain/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-gcc \
+            || { echo "::error::bundled gcc 4.9 toolchain missing at the expected path"; exit 1; }
+          test -x kernel_src/toolchain/clang/host/linux-x86/clang-r353983c/bin/clang \
+            || { echo "::error::bundled clang-r353983c toolchain missing at the expected path"; exit 1; }
+
+      - name: Survey hand-patched VFS hook points (before any cleanup)
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          echo "---- files referencing ksu_hook.h or KernelSU-Next directly ----"
+          grep -rln 'ksu_hook\.h\|KernelSU-Next' --include='*.c' --include='*.h' . 2>/dev/null || echo "(none found)"
+          echo "---- context around each include ----"
+          grep -rn -B3 -A1 'ksu_hook\.h' --include='*.c' . 2>/dev/null || true
+
       - name: Clean any previous manual KernelSU-Next integration
         run: |
           set -euo pipefail
