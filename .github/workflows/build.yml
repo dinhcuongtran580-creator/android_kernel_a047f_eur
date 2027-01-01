@@ -166,6 +166,12 @@ jobs:
           echo "---- hook-mode related options (grep) ----"
           grep -B2 -A6 -iE 'hook|kprobe' KernelSU-Next/kernel/Kconfig || true
 
+          echo "---- does this tree provide ksu_hook.h anywhere? ----"
+          find KernelSU-Next -iname 'ksu_hook.h' 2>/dev/null || true
+          echo "---- where does THIS kernel's Makefile look for it (-I flags near ksu) ----"
+          grep -n -iE 'ksu|kernelsu' Makefile 2>/dev/null || true
+          grep -rn -iE 'ksu_hook' drivers/Makefile 2>/dev/null || true
+
       - name: Apply optional extra SuSFS patch (sus branch hooks are kept as-is)
         run: |
           set -euo pipefail
